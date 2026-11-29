@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261128e"
+VERSION = "v20261129a"
 
 app = Flask(__name__)
 
@@ -5064,6 +5064,57 @@ def _favorite_rows_without_data(channels, present_ids, allowed_ids, ch_filter, c
     return rows
 
 
+def _active_booking_windows():
+    """Active bookings as dicts (channel_id, start_ts, stop_ts, provider), for deciding which airings would clash."""
+    eaglecast_active = ('queued', 'scheduled', 'agent_claimed', 'preflight', 'waiting', 'recording', 'converting',
+                        'awaiting_transfer', 'transferring')
+    now = time.time()
+    try:
+        conn = sqlite3.connect(_guide_db_path(), timeout=2)
+        conn.execute('PRAGMA busy_timeout=2000')
+        rows = conn.execute("SELECT channel_id, start_ts, stop_ts, COALESCE(stream_provider,'primestreams'), status "
+                            "FROM recordings WHERE stop_ts>? AND status IN ({})".format(','.join('?' * len(eaglecast_active))),
+                            [now] + list(eaglecast_active)).fetchall()
+        conn.close()
+    except sqlite3.Error:
+        return []
+    return [{'channel_id': str(r[0] or ''), 'start_ts': float(r[1] or 0), 'stop_ts': float(r[2] or 0),
+             'provider': r[3], 'status': r[4]} for r in rows]
+
+
+def _free_airings(progs, bookings, eagle_channels, ps_channels, ps_limit=1, eagle_expiry=None, now=None,
+                  eagle_usable=True, ps_usable=True):
+    """The airings that could be recorded without a clash, as a list (the guide's "only what I can record" view).
+
+    An airing is free when its channel is carried by a provider whose connection(s) are not all booked during the
+    airing: Eaglecast (one connection, and only up to its end date) or PrimeStreams (``ps_limit`` connections).  An
+    airing that already has a booking of its own stays in the list, since it is not a clash.  An airing that is over is
+    left out.  ``bookings`` are the active ones from ``_active_booking_windows`` with channel ids already in the same
+    form as the airings'.
+    """
+    now = time.time() if now is None else now
+    eagle_busy = [(b['start_ts'], b['stop_ts']) for b in bookings if b['provider'] == 'eaglecast']
+    ps_busy = [(b['start_ts'], b['stop_ts']) for b in bookings
+               if b['provider'] != 'eaglecast' and b.get('status') in ('queued', 'scheduled', 'agent_claimed',
+                                                                         'preflight', 'waiting', 'recording')]
+    out = []
+    for p in progs:
+        start, stop, cid = float(p['start_ts']), float(p['stop_ts']), p['channel_id']
+        if stop <= now:
+            continue
+        if any(b['channel_id'] == cid and b['start_ts'] < stop and b['stop_ts'] > start
+               and abs(b['start_ts'] - start) <= 120 for b in bookings):
+            out.append(p)               # already booked: not a clash
+            continue
+        eagle_ok = (eagle_usable and cid in eagle_channels and not (eagle_expiry and stop > eagle_expiry)
+                    and not any(bs < stop and be > start for bs, be in eagle_busy))
+        ps_ok = (ps_usable and cid in ps_channels
+                 and sum(1 for bs, be in ps_busy if bs < stop and be > start) < max(1, ps_limit))
+        if eagle_ok or ps_ok:
+            out.append(p)
+    return out
+
+
 @app.route('/epg-web/api/guide')
 def api_guide():
     """Return programmes in a time window for the grid."""
@@ -5111,6 +5162,7 @@ def api_guide():
     sd_only    = request.args.get('sd',  '0') == '1'
     hide_sd_duplicates = request.args.get('hide_sd', '1') != '0'
     hide_foreign = request.args.get('hide_foreign', '0') == '1'
+    free_only = request.args.get('free', '0') == '1'       # only airings that could be recorded without a clash
     hide_adult = _hide_adult_for_request()
     ps_only = ps_only or ps_episode_only
 
@@ -5416,6 +5468,23 @@ def api_guide():
                 else 'Other favorites'
             )
 
+    if free_only:
+        try:
+            eagle_ids_now = {id_to_canonical.get(c, c) for c in get_eaglecast_channel_ids(guide_db_path)}
+            ps_ids_now = {id_to_canonical.get(c, c) for c in get_ps_channel_ids(guide_db_path, movies_db_path)}
+            bookings_now = [dict(b, channel_id=id_to_canonical.get(b['channel_id'], b['channel_id']))
+                            for b in _active_booking_windows()]
+            health = _primestreams_health()
+            expiry_now = _eaglecast_expiry()[0]
+            progs_in_window = _free_airings(
+                [p for p in progs_in_window if not _is_foreign_recording_feed(p.get('channel', ''))],
+                bookings_now, eagle_ids_now, ps_ids_now, _primestreams_max_connections(), expiry_now,
+                eagle_usable=_eaglecast_enabled(),
+                ps_usable=_primestreams_enabled() and health.get('state') not in ('inactive', 'refused'))
+            left = {p['channel_id'] for p in progs_in_window}
+            ordered_channels = [c for c in ordered_channels if c['id'] in left]      # no empty rows in this view
+        except Exception as exc:
+            print(f'[guide] could not work out which airings are free: {exc}')
     ch_offset = int(request.args.get('ch_offset', 0))
     ch_cap    = 200
     total_ch  = len(ordered_channels)
@@ -12283,6 +12352,9 @@ tr:hover td{background:#141414;}
     <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:#94a3b8;white-space:nowrap;cursor:pointer;" title="Hide channels that are clearly not in English (Spanish, French, Filipino and so on)">
       <input id="hide-foreign" type="checkbox" checked onchange="localStorage.setItem('epg_hide_foreign',this.checked ? '1' : '0');fetchAndRenderGuide()"> Hide non-English <span id="hidden-count-foreign" style="color:#64748b;"></span>
     </label>
+    <label style="display:flex;align-items:center;gap:6px;color:#cbd5e1;font-size:14px;cursor:pointer;" title="Show only airings that could be recorded now without clashing with another booking (a connection is free, and the channel is carried). Off shows everything.">
+      <input id="free-only" type="checkbox" onchange="localStorage.setItem('epg_free_only',this.checked ? '1' : '0');fetchAndRenderGuide()"> Only what I can record
+    </label>
     <span id="adult-controls" style="display:none;">
       <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:#94a3b8;white-space:nowrap;cursor:pointer;" title="Hide adult channels and programmes">
         <input id="hide-adult" type="checkbox" checked onchange="onAdultToggle(this)"> Hide adult <span id="hidden-count-adult" style="color:#64748b;"></span>
@@ -12920,6 +12992,8 @@ async function autoLoad() {
   if (hideSd) hideSd.checked = localStorage.getItem('epg_hide_sd_duplicates') !== '0';
   const hideForeign = document.getElementById('hide-foreign');
   if (hideForeign) hideForeign.checked = localStorage.getItem('epg_hide_foreign') !== '0';   // on unless you switched it off
+  const freeOnly = document.getElementById('free-only');
+  if (freeOnly) freeOnly.checked = localStorage.getItem('epg_free_only') === '1';   // off unless you switched it on
   const hideAdult = document.getElementById('hide-adult');
   if (hideAdult) hideAdult.checked = localStorage.getItem('epg_hide_adult') !== '0';   // on unless you unlocked it
   renderFavoriteTeams();
@@ -14337,6 +14411,7 @@ async function fetchAndRenderGuide() {
   }
   if (!document.getElementById('hide-sd-duplicates').checked) params.set('hide_sd', '0');
   if (document.getElementById('hide-foreign').checked) params.set('hide_foreign', '1');
+  if (document.getElementById('free-only') && document.getElementById('free-only').checked) params.set('free', '1');
   if (!document.getElementById('hide-adult').checked) params.set('hide_adult', '0');
   params.set('ch_offset', _chOffset);
   try {
