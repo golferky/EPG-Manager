@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261129a"
+VERSION = "v20261129b"
 
 app = Flask(__name__)
 
@@ -5064,6 +5064,52 @@ def _favorite_rows_without_data(channels, present_ids, allowed_ids, ch_filter, c
     return rows
 
 
+PLEX_GAP_PROBES_PER_REQUEST = 12       # Plex files read per guide request when comparing quality; the answers are cached
+
+
+def _plex_gap_airings(progs, plex_index, episode_keys, quality_by_id, specs_for):
+    """The airings worth recording for Plex: not in Plex yet, or a film whose Plex copy is worse than this channel's picture.
+
+    Returns ``(kept airings, how many Plex films could not be compared yet)``.  A numbered episode counts as in Plex when
+    its season and episode are there; a film (or any airing without numbers) when a Plex folder has that title, and that
+    year if the guide gives one.  An airing with no numbers of a show that is in Plex is left out (the episode is not
+    known, so it cannot be called new).  A film that is in Plex is kept only when the channel's sampled picture is better
+    by the same rule the recorder uses (``quality_decision``: resolution, then frame rate); ``specs_for(title, year)`` gives
+    the Plex file's specs (None when not looked at yet), and a film whose picture is not known is left out.
+    """
+    from recording_agent import quality_decision
+    movies, versions, shows = plex_index.get('movies', set()), plex_index.get('movie_versions', set()), plex_index.get('shows', set())
+    kept, unchecked = [], 0
+    for p in progs:
+        key = _norm_plex_show(p.get('title', ''))
+        if p.get('season_num') is not None and p.get('episode_num') is not None:
+            if f"{key}|{int(p['season_num'])}|{int(p['episode_num'])}" not in episode_keys:
+                kept.append(p)
+            continue
+        year = _clean_year(p.get('year', '')) or _plex_title_and_year(p.get('title', ''))[1]
+        in_plex = ((key, year) in versions) if year else (key in movies)
+        if not in_plex:
+            if key not in shows:
+                kept.append(p)               # not a film in Plex, and not a show we have: new
+            continue
+        sample = quality_by_id.get(p['channel_id']) or {}
+        if not sample.get('height'):
+            continue
+        specs = specs_for(p.get('title', ''), year)
+        if specs is None:
+            unchecked += 1
+            continue
+        if not specs.get('found') or not specs.get('height'):
+            continue
+        existing = {'width': specs.get('width') or 0, 'height': specs.get('height') or 0,
+                    'fps': float(specs.get('fps') or 0)}
+        incoming = {'width': sample.get('width') or 0, 'height': sample.get('height') or 0,
+                    'fps': float(sample.get('fps') or 0)}
+        if quality_decision(existing, incoming)[0]:
+            kept.append(p)
+    return kept, unchecked
+
+
 def _active_booking_windows():
     """Active bookings as dicts (channel_id, start_ts, stop_ts, provider), for deciding which airings would clash."""
     eaglecast_active = ('queued', 'scheduled', 'agent_claimed', 'preflight', 'waiting', 'recording', 'converting',
@@ -5163,6 +5209,7 @@ def api_guide():
     hide_sd_duplicates = request.args.get('hide_sd', '1') != '0'
     hide_foreign = request.args.get('hide_foreign', '0') == '1'
     free_only = request.args.get('free', '0') == '1'       # only airings that could be recorded without a clash
+    plex_gap_only = request.args.get('plex_gap', '0') == '1'   # only airings not in Plex, or better than the Plex copy
     hide_adult = _hide_adult_for_request()
     ps_only = ps_only or ps_episode_only
 
@@ -5485,6 +5532,31 @@ def api_guide():
             ordered_channels = [c for c in ordered_channels if c['id'] in left]      # no empty rows in this view
         except Exception as exc:
             print(f'[guide] could not work out which airings are free: {exc}')
+    plex_unchecked = 0
+    if plex_gap_only:
+        try:
+            quality_early = {}
+            qconn = sqlite3.connect(guide_db_path)
+            qconn.row_factory = sqlite3.Row
+            for row in qconn.execute('SELECT channel_id,width,height,fps FROM channel_stream_quality WHERE height > 0'):
+                quality_early[id_to_canonical.get(row['channel_id'], row['channel_id'])] = dict(row)
+            qconn.close()
+            budget = [PLEX_GAP_PROBES_PER_REQUEST]
+
+            def specs_for(title, year):
+                cached = _plex_copy_specs(title, year, probe=False)
+                if cached is not None:
+                    return cached
+                if budget[0] <= 0:
+                    return None
+                budget[0] -= 1
+                return _plex_copy_specs(title, year, probe=True)
+            progs_in_window, plex_unchecked = _plex_gap_airings(
+                progs_in_window, _plex_wanted_title_index(), _plex_episode_keys(_plex_tv_path(cfg)), quality_early, specs_for)
+            left = {p['channel_id'] for p in progs_in_window}
+            ordered_channels = [c for c in ordered_channels if c['id'] in left]      # no empty rows in this view
+        except Exception as exc:
+            print(f'[guide] could not work out which airings are missing from Plex: {exc}')
     ch_offset = int(request.args.get('ch_offset', 0))
     ch_cap    = 200
     total_ch  = len(ordered_channels)
@@ -5536,6 +5608,7 @@ def api_guide():
         'total_channels': total_ch,
         'ch_offset':    ch_offset,
         'eaglecast_channel_ids': sorted(eaglecast_display_ids),
+        'plex_unchecked': plex_unchecked,
         'programmes':   progs_in_window,
     })
 
@@ -8777,22 +8850,25 @@ def api_plex_series_scan():
         status = dict(_plex_series_scan)
     return jsonify(status)
 
-@app.route('/epg-web/api/plex/info')
-def api_plex_info():
-    title = request.args.get('title', '').strip()
-    if not title:
-        return jsonify({'error': 'no title'}), 400
+def _plex_copy_specs(title, requested_year='', probe=True):
+    """The Plex copy's file specs (size, resolution, frame rate, codecs) as a dict, cached.
+
+    ``{'found': False}`` when there is no copy.  With ``probe=False`` only a cached answer is returned (None when the
+    file has not been looked at yet), so a caller can bound how many files it reads.
+    """
     def _norm(t):
         return fold_title(t)
-    clean_title, requested_year = _plex_title_and_year(title)
-    requested_year = requested_year or _clean_year(request.args.get('year', ''))
+    clean_title, year_in_title = _plex_title_and_year(title)
+    requested_year = year_in_title or requested_year
     cache_key = _norm(clean_title) + '|' + requested_year
     if cache_key in _plex_info_cache:
-        return jsonify(_plex_info_cache[cache_key])
+        return _plex_info_cache[cache_key]
+    if not probe:
+        return None
     cfg = load_config()
     plex_dir = cfg.get('plex_path', '/Volumes/Plex-1/Movies')
     if not os.path.isdir(plex_dir):
-        return jsonify({'found': False, 'error': 'plex not mounted'})
+        return {'found': False, 'error': 'plex not mounted'}
     norm_title = _norm(clean_title)
     matched_folder = None
     for name in os.listdir(plex_dir):
@@ -8808,20 +8884,20 @@ def api_plex_info():
         matched_folder = fp
         break
     if not matched_folder:
-        return jsonify({'found': False})
+        return {'found': False}
     mp4_file = next((os.path.join(matched_folder, f)
                      for f in os.listdir(matched_folder) if f.endswith('.mp4')), None)
     if not mp4_file:
-        return jsonify({'found': False})
+        return {'found': False}
     size_gb = os.path.getsize(mp4_file) / (1024**3)
     result = {'found': True, 'size': f'{size_gb:.2f} GB', 'file': os.path.basename(mp4_file)}
     try:
         import subprocess as _sp
-        probe = _sp.run(
+        probe_run = _sp.run(
             ['ffprobe', '-v', 'quiet', '-print_format', 'json', '-show_streams', mp4_file],
             capture_output=True, text=True, timeout=10)
-        if probe.returncode == 0:
-            data = json.loads(probe.stdout)
+        if probe_run.returncode == 0:
+            data = json.loads(probe_run.stdout)
             for s in data.get('streams', []):
                 if s.get('codec_type') == 'video':
                     fps = ''
@@ -8837,7 +8913,15 @@ def api_plex_info():
     except Exception as e:
         result['ffprobe_error'] = str(e)
     _plex_info_cache[cache_key] = result
-    return jsonify(result)
+    return result
+
+
+@app.route('/epg-web/api/plex/info')
+def api_plex_info():
+    title = request.args.get('title', '').strip()
+    if not title:
+        return jsonify({'error': 'no title'}), 400
+    return jsonify(_plex_copy_specs(title, _clean_year(request.args.get('year', ''))))
 
 @app.route('/epg-web/api/stream-info')
 def api_stream_info():
@@ -12355,6 +12439,9 @@ tr:hover td{background:#141414;}
     <label style="display:flex;align-items:center;gap:6px;color:#cbd5e1;font-size:14px;cursor:pointer;" title="Show only airings that could be recorded now without clashing with another booking (a connection is free, and the channel is carried). Off shows everything.">
       <input id="free-only" type="checkbox" onchange="localStorage.setItem('epg_free_only',this.checked ? '1' : '0');fetchAndRenderGuide()"> Only what I can record
     </label>
+    <label style="display:flex;align-items:center;gap:6px;color:#cbd5e1;font-size:14px;cursor:pointer;" title="Show only airings that are not in Plex yet, or films whose Plex copy is lower quality than this channel's picture. A show you already have, without episode numbers, is left out.">
+      <input id="plex-gap" type="checkbox" onchange="localStorage.setItem('epg_plex_gap',this.checked ? '1' : '0');fetchAndRenderGuide()"> Not in Plex (or worse copy) <span id="plex-gap-note" style="color:#fbbf24;"></span>
+    </label>
     <span id="adult-controls" style="display:none;">
       <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:#94a3b8;white-space:nowrap;cursor:pointer;" title="Hide adult channels and programmes">
         <input id="hide-adult" type="checkbox" checked onchange="onAdultToggle(this)"> Hide adult <span id="hidden-count-adult" style="color:#64748b;"></span>
@@ -12994,6 +13081,8 @@ async function autoLoad() {
   if (hideForeign) hideForeign.checked = localStorage.getItem('epg_hide_foreign') !== '0';   // on unless you switched it off
   const freeOnly = document.getElementById('free-only');
   if (freeOnly) freeOnly.checked = localStorage.getItem('epg_free_only') === '1';   // off unless you switched it on
+  const plexGap = document.getElementById('plex-gap');
+  if (plexGap) plexGap.checked = localStorage.getItem('epg_plex_gap') === '1';   // off unless you switched it on
   const hideAdult = document.getElementById('hide-adult');
   if (hideAdult) hideAdult.checked = localStorage.getItem('epg_hide_adult') !== '0';   // on unless you unlocked it
   renderFavoriteTeams();
@@ -14412,6 +14501,7 @@ async function fetchAndRenderGuide() {
   if (!document.getElementById('hide-sd-duplicates').checked) params.set('hide_sd', '0');
   if (document.getElementById('hide-foreign').checked) params.set('hide_foreign', '1');
   if (document.getElementById('free-only') && document.getElementById('free-only').checked) params.set('free', '1');
+  if (document.getElementById('plex-gap') && document.getElementById('plex-gap').checked) params.set('plex_gap', '1');
   if (!document.getElementById('hide-adult').checked) params.set('hide_adult', '0');
   params.set('ch_offset', _chOffset);
   try {
@@ -14424,6 +14514,9 @@ async function fetchAndRenderGuide() {
     if (d.error) { setGS(d.error,'err'); return; }
     if (requestId !== _guideFetchId) return;
     setHiddenCounts(d.hidden_counts);
+    const gapNote = document.getElementById('plex-gap-note');
+    if (gapNote) gapNote.textContent = (document.getElementById('plex-gap') && document.getElementById('plex-gap').checked && d.plex_unchecked)
+      ? '(' + d.plex_unchecked + ' film' + (d.plex_unchecked === 1 ? '' : 's') + ' in Plex still being compared; refresh in a moment)' : '';
     _guideData = d;
     if (!_guideWindowStart) _guideWindowStart = d.window_start;
     renderGuide();

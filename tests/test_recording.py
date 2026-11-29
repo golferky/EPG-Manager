@@ -7242,3 +7242,100 @@ class OnlyWhatICanRecordTests(unittest.TestCase):
         self.assertIn('id="free-only"', html)
         self.assertIn("epg_free_only", html)
         self.assertIn("params.set('free', '1')", html)
+
+
+class NotInPlexOrWorseTests(unittest.TestCase):
+    """The guide can show only airings that are missing from Plex, or films whose Plex copy is worse (optional)."""
+
+    INDEX = {"movies": {"heat", "topgun"}, "movie_versions": {("heat", "1995"), ("topgun", "1986")}, "shows": {"columbo"}}
+    EPISODES = {"columbo|1|1"}
+
+    def _prog(self, title, cid="c", **kw):
+        p = {"title": title, "channel_id": cid, "channel": cid, "start_ts": 1, "stop_ts": 2}
+        p.update(kw)
+        return p
+
+    def _run(self, progs, quality, specs):
+        calls = []
+
+        def specs_for(title, year):
+            calls.append(title)
+            return specs.get(title)
+        kept, unchecked = server._plex_gap_airings(progs, self.INDEX, self.EPISODES, quality, specs_for)
+        return [p["title"] for p in kept], unchecked, calls
+
+    def test_not_in_plex_is_kept_and_in_plex_without_a_better_picture_is_not(self):
+        progs = [self._prog("Brand New Film", year="2020"), self._prog("Heat (1995)")]
+        kept, unchecked, _ = self._run(progs, {"c": {"width": 1280, "height": 720, "fps": 25}},
+                                       {"Heat (1995)": {"found": True, "width": 1920, "height": 1080, "fps": "23.976"}})
+        self.assertEqual(kept, ["Brand New Film"])
+        self.assertEqual(unchecked, 0)
+
+    def test_a_film_with_a_worse_plex_copy_is_kept(self):
+        kept, _, _ = self._run([self._prog("Heat", year="1995")], {"c": {"width": 1920, "height": 1080, "fps": 24}},
+                               {"Heat": {"found": True, "width": 1280, "height": 720, "fps": "24"}})
+        self.assertEqual(kept, ["Heat"])
+
+    def test_the_year_decides_whether_a_remake_is_in_plex(self):
+        kept, _, _ = self._run([self._prog("Heat", year="2099")], {}, {})
+        self.assertEqual(kept, ["Heat"])             # another film of that title: not in Plex
+
+    def test_episodes_by_number_and_shows_you_have_without_numbers(self):
+        progs = [self._prog("Columbo", season_num=1, episode_num=1), self._prog("Columbo", season_num=1, episode_num=2),
+                 self._prog("Columbo"), self._prog("Some Other Show")]
+        kept, _, _ = self._run(progs, {}, {})
+        self.assertEqual(kept, ["Columbo", "Some Other Show"])        # S1E2 is new; the unnumbered Columbo is left out; S1E1 owned
+
+    def test_unknown_picture_or_unread_plex_file_is_left_out_and_counted(self):
+        progs = [self._prog("Heat", year="1995"), self._prog("Top Gun", cid="d", year="1986")]
+        kept, unchecked, calls = self._run(progs, {"c": {"width": 1920, "height": 1080, "fps": 24}}, {})
+        self.assertEqual(kept, [])
+        self.assertEqual(unchecked, 1)               # Heat could not be read yet; Top Gun's channel has no picture sample
+        self.assertEqual(calls, ["Heat"])
+
+    def test_the_specs_helper_returns_only_the_cache_when_not_probing(self):
+        server._plex_info_cache.pop("zzunseenfilm|", None)
+        self.assertIsNone(server._plex_copy_specs("Zz Unseen Film", "", probe=False))
+        server._plex_info_cache["zzunseenfilm|"] = {"found": True, "height": 480}
+        try:
+            self.assertEqual(server._plex_copy_specs("Zz Unseen Film", "", probe=False)["height"], 480)
+        finally:
+            server._plex_info_cache.pop("zzunseenfilm|", None)
+
+    def test_the_guide_endpoint_applies_it_only_when_asked_and_the_page_sends_it(self):
+        from datetime import datetime as _dt, timezone as _tz
+        temp = tempfile.mkdtemp()
+        db = os.path.join(temp, "guide.db")
+        server.ensure_guide_db(db)
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE IF NOT EXISTS channel_stream_quality (channel_id TEXT, width INTEGER, height INTEGER, "
+                     "fps REAL, video_codec TEXT, audio_codec TEXT, audio_channels INTEGER, bitrate INTEGER, sampled_at REAL)")
+        conn.commit(); conn.close()
+        start = _dt.now(_tz.utc).replace(minute=0, second=0, microsecond=0).timestamp() + 3600
+        channels = [{"id": "n", "name": "N", "icon": "", "language": "en"}, {"id": "h", "name": "H", "icon": "", "language": "en"}]
+        progs = [{"title": "New Film", "channel_id": "n", "channel": "N", "start_ts": start, "stop_ts": start + 3600,
+                  "start_iso": "", "stop_iso": "", "start_fmt": "", "stop_fmt": "", "desc": "", "category": "", "year": "2024"},
+                 {"title": "Heat", "channel_id": "h", "channel": "H", "start_ts": start, "stop_ts": start + 3600,
+                  "start_iso": "", "stop_iso": "", "start_fmt": "", "stop_fmt": "", "desc": "", "category": "", "year": "1995"}]
+        epg = {"channels": channels, "channel_map": {"n": "N", "h": "H"}, "programmes": progs, "programme_starts": [start, start]}
+        deadline = time.time() + 10
+        while time.time() < deadline and (server._startup_status.get("loading") or server._startup_status.get("background_loading")):
+            time.sleep(0.05)
+        try:
+            with mock.patch.dict(server._epg, epg), \
+                    mock.patch.object(server, "load_config", lambda: {"timezone": "UTC", "guide_db_path": db}), \
+                    mock.patch.object(server, "_plex_wanted_title_index", return_value=NotInPlexOrWorseTests.INDEX), \
+                    mock.patch.object(server, "_plex_episode_keys", return_value=set()):
+                client = server.app.test_client()
+                everything = client.get("/epg-web/api/guide?hours=3").get_json()
+                only = client.get("/epg-web/api/guide?hours=3&plex_gap=1").get_json()
+        finally:
+            import shutil
+            shutil.rmtree(temp, ignore_errors=True)
+        self.assertEqual(sorted(p["title"] for p in everything["programmes"]), ["Heat", "New Film"])
+        self.assertEqual([p["title"] for p in only["programmes"]], ["New Film"])
+        self.assertEqual([c["id"] for c in only["channels"]], ["n"])
+        html = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertIn('id="plex-gap"', html)
+        self.assertIn("params.set('plex_gap', '1')", html)
+        self.assertIn("epg_plex_gap", html)
