@@ -7157,3 +7157,88 @@ class SeriesNotAddedAsWantedMovieTests(unittest.TestCase):
             server._after_failed_report(row, "ended early", "ended early")
         self.assertIn("left to the series pass", out.getvalue())
         self.assertEqual(self.added, [])
+
+
+class OnlyWhatICanRecordTests(unittest.TestCase):
+    """The guide can show only the airings that could be recorded without a clash (optional)."""
+
+    def setUp(self):
+        self.now = 1_000_000.0
+
+    def _p(self, cid, start_h, hours=1):
+        return {"title": cid, "channel_id": cid, "channel": cid, "start_ts": self.now + start_h * 3600,
+                "stop_ts": self.now + (start_h + hours) * 3600}
+
+    def _book(self, cid, start_h, hours, provider, status="queued"):
+        return {"channel_id": cid, "start_ts": self.now + start_h * 3600, "stop_ts": self.now + (start_h + hours) * 3600,
+                "provider": provider, "status": status}
+
+    def _free(self, progs, bookings, eagle=(), ps=(), **kw):
+        return [p["title"] for p in server._free_airings(progs, bookings, set(eagle), set(ps), now=self.now, **kw)]
+
+    def test_a_channel_nobody_carries_is_left_out(self):
+        self.assertEqual(self._free([self._p("x", 1)], []), [])
+
+    def test_free_connection_means_free(self):
+        self.assertEqual(self._free([self._p("e", 1), self._p("p", 1)], [], eagle=["e"], ps=["p"]), ["e", "p"])
+
+    def test_eaglecast_busy_then_primestreams_takes_it_else_it_clashes(self):
+        busy = [self._book("other", 1, 2, "eaglecast")]
+        self.assertEqual(self._free([self._p("both", 1)], busy, eagle=["both"], ps=["both"]), ["both"])      # falls back
+        self.assertEqual(self._free([self._p("e", 1)], busy, eagle=["e"]), [])                              # Eaglecast only: clash
+        busy += [self._book("other2", 0, 3, "primestreams")]
+        self.assertEqual(self._free([self._p("both", 1)], busy, eagle=["both"], ps=["both"]), [])           # both busy
+
+    def test_primestreams_limit_counts_connections(self):
+        busy = [self._book("o1", 1, 2, "primestreams")]
+        self.assertEqual(self._free([self._p("p", 1)], busy, ps=["p"], ps_limit=1), [])
+        self.assertEqual(self._free([self._p("p", 1)], busy, ps=["p"], ps_limit=2), ["p"])
+
+    def test_an_airing_that_is_already_booked_stays_visible(self):
+        busy = [self._book("e", 1, 1, "eaglecast")]
+        self.assertEqual(self._free([self._p("e", 1)], busy, eagle=["e"]), ["e"])
+
+    def test_eaglecast_ending_before_the_airing_and_switched_off_providers(self):
+        self.assertEqual(self._free([self._p("e", 5)], [], eagle=["e"], eagle_expiry=self.now + 3600), [])
+        self.assertEqual(self._free([self._p("e", 1)], [], eagle=["e"], eagle_usable=False), [])
+        self.assertEqual(self._free([self._p("p", 1)], [], ps=["p"], ps_usable=False), [])
+
+    def test_finished_airings_are_left_out(self):
+        self.assertEqual(self._free([self._p("e", -3)], [], eagle=["e"]), [])
+
+    def test_the_guide_endpoint_applies_it_only_when_asked(self):
+        from datetime import datetime as _dt, timezone as _tz
+        start = _dt.now(_tz.utc).replace(minute=0, second=0, microsecond=0).timestamp() + 3600
+        channels = [{"id": c, "name": c, "icon": "", "language": "en"} for c in ("free", "clash", "nobody")]
+        progs = [{"title": "T" + c["id"], "channel_id": c["id"], "channel": c["name"], "start_ts": start,
+                  "stop_ts": start + 3600, "start_iso": "", "stop_iso": "", "start_fmt": "", "stop_fmt": "",
+                  "desc": "", "category": ""} for c in channels]
+        epg = {"channels": channels, "channel_map": {c["id"]: c["name"] for c in channels}, "programmes": progs,
+               "programme_starts": [start] * len(progs)}
+        booking = {"channel_id": "other", "start_ts": start - 60, "stop_ts": start + 7200, "provider": "eaglecast",
+                   "status": "queued"}
+        deadline = time.time() + 10
+        while time.time() < deadline and (server._startup_status.get("loading") or server._startup_status.get("background_loading")):
+            time.sleep(0.05)
+        with mock.patch.dict(server._epg, epg), \
+                mock.patch.object(server, "load_config", lambda: {"timezone": "UTC"}), \
+                mock.patch.object(server, "get_eaglecast_channel_ids", return_value={"clash"}), \
+                mock.patch.object(server, "get_ps_channel_ids", return_value={"free"}), \
+                mock.patch.object(server, "_active_booking_windows", return_value=[booking]), \
+                mock.patch.object(server, "_primestreams_health", return_value={"state": "ok"}), \
+                mock.patch.object(server, "_eaglecast_expiry", return_value=(None, "")), \
+                mock.patch.object(server, "_eaglecast_enabled", return_value=True), \
+                mock.patch.object(server, "_primestreams_enabled", return_value=True), \
+                mock.patch.object(server, "_primestreams_max_connections", return_value=1):
+            client = server.app.test_client()
+            everything = client.get("/epg-web/api/guide?hours=3").get_json()
+            only = client.get("/epg-web/api/guide?hours=3&free=1").get_json()
+        self.assertEqual(sorted(c["id"] for c in everything["channels"]), ["clash", "free", "nobody"])
+        self.assertEqual([c["id"] for c in only["channels"]], ["free"])            # no empty rows
+        self.assertEqual([p["channel_id"] for p in only["programmes"]], ["free"])
+
+    def test_the_page_has_the_checkbox_and_sends_it(self):
+        html = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertIn('id="free-only"', html)
+        self.assertIn("epg_free_only", html)
+        self.assertIn("params.set('free', '1')", html)
