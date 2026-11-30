@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261130a"
+VERSION = "v20261130b"
 
 app = Flask(__name__)
 
@@ -7943,11 +7943,53 @@ def _start_auto_wanted_pass():
         threading.Thread(target=_auto_record_wanted, name='epg-auto-wanted', daemon=True).start()
 
 
+STALE_BOOKING_GRACE_SECONDS = 600       # a booking is closed out this long after its window ended without it ever running
+
+
+def _expire_missed_bookings(now=None):
+    """Close out bookings that were queued, whose time passed and that never ran; returns how many.
+
+    The start-up tidy-up covers only recordings the dashboard runs itself, so a booking handed to the recorder that never
+    started (the recorder was not running) stayed ``queued`` for ever: rows from August were still there on Nov 30.  They
+    become ``skipped_too_short`` (the status the start-up tidy-up already uses for a window that passed), with a plain
+    reason.  Nothing is deleted, and a booking still inside its window, or ended less than ``STALE_BOOKING_GRACE_SECONDS``
+    ago, is left alone.
+    """
+    now = time.time() if now is None else now
+    reason = 'Never started: its time passed before the recorder picked it up'
+    try:
+        conn = sqlite3.connect(_guide_db_path(), timeout=10)
+        conn.execute('PRAGMA busy_timeout=10000')
+        ids = [r[0] for r in conn.execute("SELECT rec_id FROM recordings WHERE status IN ('queued','scheduled') AND stop_ts<=?",
+                                          (now - STALE_BOOKING_GRACE_SECONDS,)).fetchall()]
+        if ids:
+            conn.execute("UPDATE recordings SET status='skipped_too_short', failure_reason=? "
+                         "WHERE status IN ('queued','scheduled') AND stop_ts<=?", (reason, now - STALE_BOOKING_GRACE_SECONDS))
+            conn.commit()
+        conn.close()
+    except sqlite3.Error as exc:
+        print(f'[recdb] could not close out missed bookings: {exc}')
+        return 0
+    if ids:
+        with _rec_lock:
+            for rec_id in ids:
+                rec = _recs.get(rec_id)
+                if rec and _rec_status_base(rec.get('status')) in ('queued', 'scheduled'):
+                    rec.update({'status': 'skipped_too_short', 'failure_reason': reason})
+    return len(ids)
+
+
 def _auto_record_wanted_loop():
     """Look for new Wanted airings every half hour, so a film added to Wanted is picked up soon."""
     time.sleep(90)
     while True:
         _move_bookings_past_expiry()
+        try:
+            closed = _expire_missed_bookings()
+            if closed:
+                print(f'[recdb] closed out {closed} booking(s) that never started')
+        except Exception as exc:
+            print(f'[recdb] missed-booking cleanup error: {exc}')
         try:
             _auto_record_wanted()
         except Exception as exc:

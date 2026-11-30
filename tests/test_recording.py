@@ -7393,3 +7393,60 @@ class RecorderNotConnectedBarTests(unittest.TestCase):
         self.assertIn('id="recorder-bar"', html)
         self.assertIn("loadRecorderBar", html)
         self.assertIn("/epg-web/api/recorder-status", html)
+
+
+class ClosingOutMissedBookingsTests(unittest.TestCase):
+    """Bookings that never ran are closed out, not left queued for ever."""
+
+    def setUp(self):
+        self.temp = tempfile.mkdtemp()
+        self.db = os.path.join(self.temp, "guide.db")
+        server.ensure_guide_db(self.db)
+        self.p = mock.patch.object(server, "_guide_db_path", return_value=self.db)
+        self.p.start()
+        server._init_recordings_table()
+        self.now = time.time()
+        conn = sqlite3.connect(self.db)
+        rows = [("old", "queued", self.now - 90 * 86400), ("sched", "scheduled", self.now - 3 * 86400),
+                ("justended", "queued", self.now - 120), ("future", "queued", self.now + 3600),
+                ("running", "recording", self.now - 86400), ("done", "done", self.now - 86400)]
+        for rec_id, status, stop in rows:
+            conn.execute("INSERT INTO recordings(rec_id,title,channel,channel_id,start_ts,stop_ts,status) VALUES (?,?,?,?,?,?,?)",
+                         (rec_id, rec_id, "c", "c", stop - 1800, stop, status))
+        conn.commit(); conn.close()
+
+    def tearDown(self):
+        self.p.stop()
+        import shutil
+        shutil.rmtree(self.temp, ignore_errors=True)
+
+    def _status(self, rec_id):
+        conn = sqlite3.connect(self.db)
+        row = conn.execute("SELECT status, failure_reason FROM recordings WHERE rec_id=?", (rec_id,)).fetchone()
+        conn.close()
+        return row
+
+    def test_only_old_unstarted_bookings_are_closed_and_nothing_is_deleted(self):
+        self.assertEqual(server._expire_missed_bookings(self.now), 2)
+        self.assertEqual(self._status("old")[0], "skipped_too_short")
+        self.assertIn("Never started", self._status("sched")[1])
+        for rec_id, status in (("justended", "queued"), ("future", "queued"), ("running", "recording"), ("done", "done")):
+            self.assertEqual(self._status(rec_id)[0], status, rec_id)
+        conn = sqlite3.connect(self.db)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM recordings").fetchone()[0], 6)
+        conn.close()
+
+    def test_running_it_again_does_nothing_and_the_loop_calls_it(self):
+        server._expire_missed_bookings(self.now)
+        self.assertEqual(server._expire_missed_bookings(self.now), 0)
+        self.assertIn("_expire_missed_bookings()", inspect.getsource(server._auto_record_wanted_loop))
+
+    def test_the_in_memory_copy_is_updated_too(self):
+        with server._rec_lock:
+            server._recs["old"] = {"status": "queued", "title": "old"}
+        try:
+            server._expire_missed_bookings(self.now)
+            self.assertEqual(server._recs["old"]["status"], "skipped_too_short")
+        finally:
+            with server._rec_lock:
+                server._recs.pop("old", None)
