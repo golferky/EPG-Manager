@@ -7453,3 +7453,46 @@ class ClosingOutMissedBookingsTests(unittest.TestCase):
         finally:
             with server._rec_lock:
                 server._recs.pop("old", None)
+
+
+class NoRebookingOfAnAttemptedAiringTests(unittest.TestCase):
+    """An automatic booker must not book an airing again after a booking of it has ended."""
+
+    def setUp(self):
+        self.temp = tempfile.mkdtemp()
+        self.db = os.path.join(self.temp, "guide.db")
+        server.ensure_guide_db(self.db)
+        self.p = mock.patch.object(server, "_guide_db_path", return_value=self.db)
+        self.p.start()
+        server._init_recordings_table()
+        self.start = time.time() - 600
+        conn = sqlite3.connect(self.db)
+        for rec_id, status, start in (("failed1", "failed", self.start), ("canc", "cancelled", self.start + 3600),
+                                      ("live", "queued", self.start + 7200), ("other", "failed", self.start + 86400)):
+            conn.execute("INSERT INTO recordings(rec_id,title,channel,channel_id,start_ts,stop_ts,status) VALUES (?,?,?,?,?,?,?)",
+                         (rec_id, "NFL GameDay Final", "NFL Network", "nfl", start, start + 3600, status))
+        conn.commit(); conn.close()
+
+    def tearDown(self):
+        self.p.stop()
+        import shutil
+        shutil.rmtree(self.temp, ignore_errors=True)
+
+    def test_an_ended_booking_of_the_same_airing_counts_as_tried(self):
+        self.assertTrue(server._airing_already_attempted("nfl", self.start + 2, "nfl gameday final"))
+
+    def test_other_times_channels_and_active_or_cancelled_bookings_do_not(self):
+        self.assertFalse(server._airing_already_attempted("nfl", self.start + 3600, "NFL GameDay Final"))   # cancelled only
+        self.assertFalse(server._airing_already_attempted("nfl", self.start + 7200, "NFL GameDay Final"))   # still queued
+        self.assertFalse(server._airing_already_attempted("nfl", self.start + 3600 * 5, "NFL GameDay Final"))
+        self.assertFalse(server._airing_already_attempted("other", self.start, "NFL GameDay Final"))
+
+    def test_the_record_endpoint_refuses_an_automatic_rebooking_but_not_a_manual_press(self):
+        body = {"title": "NFL GameDay Final", "channel_id": "nfl", "start_ts": self.start, "stop_ts": self.start + 3600}
+        client = server.app.test_client()
+        for origin in ("weekly", "wanted", "upgrade"):
+            data = client.post("/epg-web/api/record", json=dict(body, origin=origin)).get_json()
+            self.assertTrue(data.get("dup") and data.get("already_tried"), origin)
+        with mock.patch.object(server, "_airing_already_attempted") as attempted:
+            client.post("/epg-web/api/record", json=body)             # a press by hand does not even ask
+            attempted.assert_not_called()
