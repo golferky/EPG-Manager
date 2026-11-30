@@ -3664,3 +3664,42 @@ class PrimeStreamsConnectionCheckTests(unittest.TestCase):
             self.assertFalse(recording_agent.wait_for_free_connection(
                 api, self._job(), self.CFG, sleep=lambda *a, **k: False))
         api.patient_heartbeat.assert_not_called()
+
+
+class WaitForDashboardTests(unittest.TestCase):
+    """The recorder must not quit when the dashboard cannot be reached right after a restart."""
+
+    class FakeApi:
+        def __init__(self, failures):
+            self.failures, self.calls = list(failures), 0
+
+        def health(self):
+            self.calls += 1
+            if self.failures:
+                raise self.failures.pop(0)
+            return {"recording_backend": "agent"}
+
+    def test_it_keeps_trying_until_the_dashboard_answers(self):
+        import urllib.error
+        api = self.FakeApi([urllib.error.URLError(OSError(65, "No route to host"))] * 3)
+        sleeps, lines = [], []
+        result = recording_agent.wait_for_dashboard(api, sleep=sleeps.append, log=lines.append)
+        self.assertEqual(result, {"recording_backend": "agent"})
+        self.assertEqual(api.calls, 4)
+        self.assertEqual(sleeps, [recording_agent.STARTUP_RETRY_SECONDS] * 3)
+        self.assertEqual(len(lines), 1)               # said once, not on every try
+        self.assertIn("No route to host", lines[0])
+
+    def test_server_errors_and_timeouts_are_retried_but_a_refusal_is_not(self):
+        api = self.FakeApi([RuntimeError("EPG API HTTP 502: bad gateway"), OSError("timed out")])
+        self.assertTrue(recording_agent.wait_for_dashboard(api, sleep=lambda s: None, log=lambda t: None))
+        api = self.FakeApi([RuntimeError("EPG API HTTP 401: unauthorized")])
+        with self.assertRaises(RuntimeError):
+            recording_agent.wait_for_dashboard(api, sleep=lambda s: None, log=lambda t: None)
+        self.assertEqual(api.calls, 1)
+
+    def test_run_agent_uses_it_except_in_once_mode(self):
+        import inspect
+        source = inspect.getsource(recording_agent.run_agent)
+        self.assertIn("wait_for_dashboard(api)", source)
+        self.assertIn("api.health() if once", source)
