@@ -7439,7 +7439,10 @@ class ClosingOutMissedBookingsTests(unittest.TestCase):
     def test_running_it_again_does_nothing_and_the_loop_calls_it(self):
         server._expire_missed_bookings(self.now)
         self.assertEqual(server._expire_missed_bookings(self.now), 0)
-        self.assertIn("_expire_missed_bookings()", inspect.getsource(server._auto_record_wanted_loop))
+        loop = inspect.getsource(server._auto_record_wanted_loop)
+        self.assertIn("_expire_missed_bookings()", loop)
+        self.assertLess(loop.index("_expire_missed_bookings()"), loop.index("_move_bookings_past_expiry()"))   # before the slow step
+        self.assertIn("_expire_missed_bookings()", inspect.getsource(server._load_pending_recs))               # and at start
 
     def test_the_in_memory_copy_is_updated_too(self):
         with server._rec_lock:
