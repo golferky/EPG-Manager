@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261129b"
+VERSION = "v20261130a"
 
 app = Flask(__name__)
 
@@ -11871,6 +11871,47 @@ def _note_agent_seen(data):
                         'version': str(data.get('agent_version', '')).strip()[:40],
                         'at': time.time()})
 
+RECORDER_STALE_SECONDS = 120          # the recorder checks in about every 10 s; this long without a word is not connected
+RECORDER_GRACE_SECONDS = 120          # after the dashboard itself starts, the recorder gets this long to check in
+_dashboard_started_at = time.time()
+
+
+def _recorder_status(now, seen, started_at, waiting):
+    """Whether the recorder is connected, for the warning bar.
+
+    ``seen`` is ``_agent_seen`` (its last check-in), ``started_at`` when this dashboard started and ``waiting`` how many
+    queued bookings fall in the next 12 hours.  Not connected: no check-in for ``RECORDER_STALE_SECONDS`` (or none at all,
+    once the dashboard has been up for ``RECORDER_GRACE_SECONDS``).  ``severity`` is red when bookings are waiting for it.
+    """
+    at = float(seen.get('at') or 0)
+    if not at:
+        if now - started_at < RECORDER_GRACE_SECONDS:
+            return {'connected': True, 'starting': True, 'seconds_ago': None, 'version': '', 'waiting': waiting,
+                    'severity': ''}
+        return {'connected': False, 'starting': False, 'seconds_ago': None, 'version': '', 'waiting': waiting,
+                'severity': 'red' if waiting else 'amber'}
+    ago = max(0.0, now - at)
+    connected = ago <= RECORDER_STALE_SECONDS
+    return {'connected': connected, 'starting': False, 'seconds_ago': int(ago), 'version': seen.get('version', ''),
+            'waiting': waiting, 'severity': '' if connected else ('red' if waiting else 'amber')}
+
+
+@app.route('/epg-web/api/recorder-status')
+def api_recorder_status():
+    """Is the Mac mini's recorder checking in?  Feeds the red warning bar at the top of the page."""
+    now = time.time()
+    waiting = 0
+    try:
+        conn = sqlite3.connect(_guide_db_path(), timeout=2)
+        conn.execute('PRAGMA busy_timeout=2000')
+        waiting = conn.execute("SELECT COUNT(*) FROM recordings WHERE status IN ('queued','scheduled') "
+                               "AND start_ts>? AND start_ts<?", (now - 3600, now + 12 * 3600)).fetchone()[0]
+        conn.close()
+    except sqlite3.Error:
+        pass
+    return jsonify(_recorder_status(now, dict(_agent_seen), _dashboard_started_at, waiting))
+
+
 @app.route('/epg-web/api/agent/jobs/claim', methods=['POST'])
 def api_agent_claim():
     if not _agent_authorized():
@@ -12355,6 +12396,10 @@ tr:hover td{background:#141414;}
 <div id="reminder-bar" style="display:none;background:#78350f;color:#fde68a;padding:6px 16px;font-size:13px;border-bottom:1px solid #b45309;">
   <span id="reminder-text"></span>
   <button class="btn btn-ghost btn-sm" style="margin-left:12px;" onclick="dismissReminders()">Dismiss for today</button>
+</div>
+
+<div id="recorder-bar" style="display:none;padding:6px 16px;font-size:13px;border-bottom:1px solid #2d2d2d;">
+  <span id="recorder-text"></span>
 </div>
 
 <div id="ps-bar" style="display:none;background:#7f1d1d;color:#fecaca;padding:6px 16px;font-size:13px;border-bottom:1px solid #b91c1c;">
@@ -14087,6 +14132,28 @@ function dismissReminders() {
   document.getElementById('reminder-bar').style.display = 'none';
 }
 document.addEventListener('DOMContentLoaded', loadReminders);
+
+// The recorder on the Mac mini: a bar while it is not checking in (it stopped for 20 hours on Nov 29 with no sign on screen).
+async function loadRecorderBar() {
+  try {
+    const d = await (await fetch('/epg-web/api/recorder-status')).json();
+    const bar = document.getElementById('recorder-bar');
+    if (d.connected) { bar.style.display = 'none'; return; }
+    const red = d.severity === 'red';
+    bar.style.background = red ? '#7f1d1d' : '#78350f';
+    bar.style.color = red ? '#fecaca' : '#fde68a';
+    bar.style.borderBottomColor = red ? '#b91c1c' : '#b45309';
+    const heard = d.seconds_ago == null ? 'not heard from since the dashboard started'
+      : 'last heard from ' + (d.seconds_ago >= 120 ? Math.round(d.seconds_ago / 60) + ' minutes' : d.seconds_ago + ' seconds') + ' ago';
+    document.getElementById('recorder-text').textContent = '⚠ The recorder is not connected (' + heard + ').'
+      + (d.waiting ? ' ' + d.waiting + ' booking' + (d.waiting === 1 ? '' : 's') + ' in the next 12 hours will not record until it is back.' : '')
+      + ' Check the Mac mini: is it unlocked after a restart, and is the recorder running?';
+    bar.style.display = '';
+  } catch (e) { /* a status bar is never worth an error */ }
+}
+document.addEventListener('DOMContentLoaded', loadRecorderBar);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) loadRecorderBar(); });
+setInterval(loadRecorderBar, 30000);
 
 // PrimeStreams check: a red bar while it is not working, an amber one when it works but is switched off.
 async function loadPrimeStreamsBar() {

@@ -7339,3 +7339,57 @@ class NotInPlexOrWorseTests(unittest.TestCase):
         self.assertIn('id="plex-gap"', html)
         self.assertIn("params.set('plex_gap', '1')", html)
         self.assertIn("epg_plex_gap", html)
+
+
+class RecorderNotConnectedBarTests(unittest.TestCase):
+    """The dashboard warns when the recorder on the Mac mini has stopped checking in."""
+
+    def test_connected_when_it_checked_in_lately(self):
+        status = server._recorder_status(1000.0, {"at": 950.0, "version": "v1"}, 0.0, 3)
+        self.assertTrue(status["connected"])
+        self.assertEqual((status["severity"], status["seconds_ago"], status["version"]), ("", 50, "v1"))
+
+    def test_not_connected_after_two_minutes_red_when_bookings_wait_else_amber(self):
+        red = server._recorder_status(1000.0, {"at": 700.0, "version": "v1"}, 0.0, 2)
+        self.assertFalse(red["connected"])
+        self.assertEqual((red["severity"], red["seconds_ago"], red["waiting"]), ("red", 300, 2))
+        self.assertEqual(server._recorder_status(1000.0, {"at": 700.0}, 0.0, 0)["severity"], "amber")
+
+    def test_a_dashboard_that_just_started_gives_the_recorder_time_to_check_in(self):
+        starting = server._recorder_status(1030.0, {"at": 0.0}, 1000.0, 5)
+        self.assertTrue(starting["connected"])
+        self.assertTrue(starting["starting"])
+        never = server._recorder_status(1500.0, {"at": 0.0}, 1000.0, 5)
+        self.assertFalse(never["connected"])
+        self.assertIsNone(never["seconds_ago"])
+        self.assertEqual(never["severity"], "red")
+
+    def test_the_endpoint_counts_waiting_bookings_in_the_next_twelve_hours_only(self):
+        temp = tempfile.mkdtemp()
+        db = os.path.join(temp, "guide.db")
+        server.ensure_guide_db(db)
+        now = time.time()
+        try:
+            with mock.patch.object(server, "_guide_db_path", return_value=db):
+                server._init_recordings_table()
+                conn = sqlite3.connect(db)
+                for rec_id, start, status in (("soon", now + 3600, "queued"), ("later", now + 20 * 3600, "queued"),
+                                              ("old", now - 5 * 86400, "queued"), ("done", now + 3600, "done")):
+                    conn.execute("INSERT INTO recordings(rec_id,title,channel,channel_id,start_ts,stop_ts,status) "
+                                 "VALUES (?,?,?,?,?,?,?)", (rec_id, rec_id, "c", "c", start, start + 3600, status))
+                conn.commit(); conn.close()
+                with mock.patch.dict(server._agent_seen, {"id": "a", "version": "v9", "at": now - 600}), \
+                     mock.patch.object(server, "_dashboard_started_at", now - 86400):
+                    data = server.app.test_client().get("/epg-web/api/recorder-status").get_json()
+        finally:
+            import shutil
+            shutil.rmtree(temp, ignore_errors=True)
+        self.assertFalse(data["connected"])
+        self.assertEqual(data["waiting"], 1)                 # only the one due in the next 12 hours
+        self.assertEqual(data["severity"], "red")
+
+    def test_the_page_has_the_bar(self):
+        html = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertIn('id="recorder-bar"', html)
+        self.assertIn("loadRecorderBar", html)
+        self.assertIn("/epg-web/api/recorder-status", html)
