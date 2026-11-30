@@ -31,7 +31,7 @@ DEFAULT_RECORDING_TAIL_SECONDS = 45
 # Shown in the recorder's log when it connects.  Bump it with every change to the recorder,
 # the same way as the dashboard's VERSION: "v" + the date + a letter (a, b, c ...), the
 # letter starting again at "a" on a new day.
-AGENT_VERSION = "v20261127a"
+AGENT_VERSION = "v20261130a"
 TERMINAL_STATES = {
     'done', 'done_ts', 'cancelled', 'failed', 'error',
     'skipped_existing_better', 'skipped_too_short',
@@ -1853,9 +1853,39 @@ def maybe_start_filler(api, cfg, thread_factory=threading.Thread):
     return worker
 
 
+STARTUP_RETRY_SECONDS = 30
+
+
+def wait_for_dashboard(api, sleep=time.sleep, log=None):
+    """Ask the dashboard for its health, and keep trying until it answers.
+
+    Right after a restart the network, or the permission to use it, may not be ready for a while ("No route to host").
+    The recorder used to quit on the first failed call and stay dead until something started it again (Nov 29: about 20
+    hours and seven missed bookings).  A refusal retrying cannot fix (wrong token, wrong address: an HTTP error that is
+    not a 5xx) is still raised at once.
+    """
+    log = log or (lambda text: print(text, file=sys.stderr, flush=True))
+    attempt = 0
+    while True:
+        try:
+            return api.health()
+        except RuntimeError as exc:
+            text = str(exc)
+            if text.startswith('EPG API HTTP') and not text.startswith('EPG API HTTP 5'):
+                raise
+            error = exc
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            error = exc
+        attempt += 1
+        if attempt == 1 or attempt % 20 == 0:
+            log(f'[agent] the dashboard is not reachable yet ({error}); trying again every {STARTUP_RETRY_SECONDS} s '
+                f'(attempt {attempt})')
+        sleep(STARTUP_RETRY_SECONDS)
+
+
 def run_agent(cfg, once=False):
     api = AgentAPI(cfg)
-    health = api.health()
+    health = api.health() if once else wait_for_dashboard(api)
     max_workers = cfg['max_concurrent_recordings']
     print(f'[agent] connected; version {AGENT_VERSION}; server backend={health.get("recording_backend")}; '
           f'max recordings={max_workers}', flush=True)
