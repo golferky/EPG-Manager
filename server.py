@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261130b"
+VERSION = "v20261130c"
 
 app = Flask(__name__)
 
@@ -2577,6 +2577,12 @@ def _load_pending_recs():
     _init_recordings_table()
     _protect_pending_sports_recordings()
     _reconcile_stale_recordings()
+    try:                          # bookings the recorder never started while it (or the dashboard) was down
+        closed = _expire_missed_bookings()
+        if closed:
+            print(f'[recdb] closed out {closed} booking(s) that never started')
+    except Exception as exc:
+        print(f'[recdb] missed-booking cleanup error: {exc}')
     try:
         conn = sqlite3.connect(_guide_db_path())
         conn.row_factory = sqlite3.Row
@@ -7983,13 +7989,13 @@ def _auto_record_wanted_loop():
     """Look for new Wanted airings every half hour, so a film added to Wanted is picked up soon."""
     time.sleep(90)
     while True:
-        _move_bookings_past_expiry()
-        try:
+        try:                      # first, and quick: the Eaglecast expiry check below can take a long time
             closed = _expire_missed_bookings()
             if closed:
                 print(f'[recdb] closed out {closed} booking(s) that never started')
         except Exception as exc:
             print(f'[recdb] missed-booking cleanup error: {exc}')
+        _move_bookings_past_expiry()
         try:
             _auto_record_wanted()
         except Exception as exc:
