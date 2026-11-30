@@ -7496,3 +7496,49 @@ class NoRebookingOfAnAttemptedAiringTests(unittest.TestCase):
         with mock.patch.object(server, "_airing_already_attempted") as attempted:
             client.post("/epg-web/api/record", json=body)             # a press by hand does not even ask
             attempted.assert_not_called()
+
+
+class GuideRefreshesAfterABookingTests(unittest.TestCase):
+    """With a server-side guide filter ticked, the grid is fetched again after a booking, cancel or move."""
+
+    def test_the_page_hooks_the_refresh_into_every_booking_path(self):
+        page = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertIn("function refreshGuideForFilters()", page)
+        self.assertIn("refreshGuideForFilters(); }", page)                        # overlapBarSoon (post / plannerCall)
+        quick = page[page.index("async function quickRecord"):page.index("async function quickRecord") + 2500]
+        self.assertIn("refreshGuideForFilters();", quick)
+        record_airing = page[page.index("async function recordAiring"):page.index("async function recordAiring") + 6000]
+        self.assertIn("refreshGuideForFilters();", record_airing)
+
+    def test_it_refreshes_once_per_burst_only_when_a_filter_is_ticked_and_the_guide_is_showing(self):
+        import shutil as _sh, subprocess, textwrap
+        if not _sh.which("node"):
+            self.skipTest("node is not installed")
+        page = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        start = page.index("let _guideFilterTimer = null;")
+        end = page.index("document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshGuideForFilters(); });")
+        code = page[start:end]
+        harness = textwrap.dedent("""
+            const els = {'free-only': {checked: false}, 'plex-gap': {checked: false}, 'pane-guide': {offsetParent: {}}};
+            global.document = {hidden: false, getElementById: id => els[id] || null};
+            let timer = null, fetches = 0;
+            global.setTimeout = (fn, ms) => { timer = fn; return 1; };
+            global.clearTimeout = () => { timer = null; };
+            global.fetchAndRenderGuide = () => { fetches++; };
+            %s
+            refreshGuideForFilters();
+            if (timer) throw new Error('scheduled with no filter ticked');
+            els['free-only'].checked = true;
+            refreshGuideForFilters(); refreshGuideForFilters(); refreshGuideForFilters();
+            timer(); timer = null;
+            if (fetches !== 1) throw new Error('expected one fetch for a burst, got ' + fetches);
+            els['pane-guide'].offsetParent = null;                 // another tab is showing
+            refreshGuideForFilters(); timer();
+            if (fetches !== 1) throw new Error('fetched while the guide tab was hidden');
+            els['pane-guide'].offsetParent = {}; els['free-only'].checked = false; els['plex-gap'].checked = true;
+            refreshGuideForFilters(); timer();
+            if (fetches !== 2) throw new Error('the Not in Plex box should also refresh');
+            console.log('ok');
+        """) % code
+        result = subprocess.run(["node", "-e", harness], capture_output=True, text=True)
+        self.assertEqual(result.stdout.strip(), "ok", result.stderr)
