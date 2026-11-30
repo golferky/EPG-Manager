@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261130c"
+VERSION = "v20261130d"
 
 app = Flask(__name__)
 
@@ -10758,7 +10758,11 @@ def _schedule_active_weekly_recordings(guide_db_path=None):
                 }):
                     response = api_record()
                 if getattr(response, 'status_code', 500) < 300:
-                    queued += 1
+                    try:
+                        booked = not (response.get_json() or {}).get('dup')
+                    except Exception:
+                        booked = True
+                    queued += 1 if booked else 0
         conn.close()
         if queued:
             print(f'[weekly] queued {queued} weekly airing(s)')
@@ -10897,6 +10901,27 @@ def api_weekly_recording_add():
         'ok': True, 'current_queued': current_queued, 'scheduled': future_queued,
         'weekday': local.strftime('%A'), 'time': local.strftime('%-I:%M %p'),
     })
+
+def _airing_already_attempted(channel_id, start_ts, title):
+    """True when this exact airing (same channel and title, start within 5 s) already has a booking that has ended.
+
+    Failed, finished, skipped and missed bookings are not "active", so the duplicate check let an automatic booker (the
+    weekly rule above all) book the same airing again after each failure: on Nov 30 NFL GameDay Final at 6:00 AM was
+    booked eight times, they started together and fought over the one PrimeStreams connection.  A cancelled booking is
+    not counted here (``_is_cancelled_by_user`` decides about those).
+    """
+    try:
+        conn = sqlite3.connect(_guide_db_path(), timeout=3)
+        conn.execute('PRAGMA busy_timeout=3000')
+        row = conn.execute("SELECT 1 FROM recordings WHERE channel_id=? AND lower(title)=lower(?) "
+                           "AND start_ts>? AND start_ts<? AND status NOT IN "
+                           "('cancelled','queued','scheduled','agent_claimed','preflight','waiting','recording') LIMIT 1",
+                           (channel_id, str(title or ''), float(start_ts) - 5, float(start_ts) + 5)).fetchone()
+        conn.close()
+        return bool(row)
+    except (sqlite3.Error, TypeError, ValueError):
+        return False
+
 
 def _find_duplicate_recording(recs, title, start_ts, channel_id='', stream_provider='', stream_id=''):
     """Return the id of an active job that already covers this airing, else None.
@@ -11275,6 +11300,10 @@ def api_record():
     if origin != 'manual' and _is_cancelled_by_user(_user_cancelled_airings(), channel_id, start_ts):
         return jsonify({'ok': False, 'cancelled_by_user': True,
                         'error': 'You cancelled this airing, so automatic booking skips it.'}), 409
+    # An automatic booker never books an airing again once a booking of it has ended (failed, finished, skipped): a failed
+    # one is retried on ANOTHER airing by the retry search, not by booking the same one over and over.
+    if origin != 'manual' and _airing_already_attempted(channel_id, start_ts, title):
+        return jsonify({'ok': True, 'id': 'dup', 'dup': True, 'already_tried': True})
     rec_id     = str(uuid.uuid4())[:8]
     cfg2        = load_config()
     guide_db    = cfg2.get('guide_db_path', os.path.join(BASE_DIR, 'guide.db'))
