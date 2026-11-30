@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261130d"
+VERSION = "v20261130e"
 
 app = Flask(__name__)
 
@@ -13885,6 +13885,7 @@ async function quickRecord(key, btnEl, confirmChannel=false) {
     if (d.ok && !d.error) {
       btnEl.textContent = '⏱';
       _guideRecMap[key] = {status:'queued', autoUpgrade:false};
+      refreshGuideForFilters();
     } else {
       btnEl.textContent = '⏺';
       btnEl.className = 'rec-btn';
@@ -14300,8 +14301,27 @@ document.addEventListener('DOMContentLoaded', loadOverlapBar);
 // Keep the bar in step with what you do: look again right after anything that books, cancels or moves a recording,
 // when you come back to this tab, and every minute (it used to be every 10, so a cancelled booking kept showing).
 function overlapBarSoon(url) {
-  if (/record/.test(String(url || ''))) setTimeout(loadOverlapBar, 1500);
+  if (/record/.test(String(url || ''))) { setTimeout(loadOverlapBar, 1500); refreshGuideForFilters(); }
 }
+// With Only what I can record (or Not in Plex) ticked, the grid is filtered by the server, so a booking, a cancel or a
+// move changes which airings qualify: fetch the guide again a moment after one (once for a burst), when you come back
+// to the tab, and every five minutes while you look at it.  Nothing happens when neither box is ticked.
+let _guideFilterTimer = null;
+function guideFiltersOn() {
+  const free = document.getElementById('free-only'), gap = document.getElementById('plex-gap');
+  return !!((free && free.checked) || (gap && gap.checked));
+}
+function guideTabVisible() {
+  const pane = document.getElementById('pane-guide');
+  return !!pane && pane.offsetParent !== null && !document.hidden;
+}
+function refreshGuideForFilters() {
+  if (!guideFiltersOn()) return;
+  clearTimeout(_guideFilterTimer);
+  _guideFilterTimer = setTimeout(() => { if (guideFiltersOn() && guideTabVisible()) fetchAndRenderGuide(); }, 1500);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshGuideForFilters(); });
+setInterval(() => { if (guideFiltersOn() && guideTabVisible()) fetchAndRenderGuide(); }, 300000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) loadOverlapBar(); });
 setInterval(loadOverlapBar, 60000);
 
@@ -16151,6 +16171,7 @@ async function recordAiring(airing, title, button, allowCommercialMovie=false, y
     }
     startRecPoll();
     refreshGuideRecMap().then(() => renderGuide());
+    refreshGuideForFilters();
   } else {
     btn.disabled = false; btn.textContent = allowCommercialMovie ? '● Record remaining' : '⏱ Record';
     if (r.slot_full) showSlotFullModal(r, () => recordAiring(airing, title, btn, allowCommercialMovie, year));
