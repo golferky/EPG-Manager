@@ -1289,6 +1289,7 @@ class OverlapBarStaysCurrentTests(unittest.TestCase):
         script = """
         const looks = [];
         function loadOverlapBar() { looks.push('look'); }
+        function refreshGuideForFilters() {}
         const real = setTimeout; global.setTimeout = (fn) => fn();
         function overlapBarSoon(url) {""" + body + """
         }
