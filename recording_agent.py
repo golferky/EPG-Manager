@@ -31,7 +31,7 @@ DEFAULT_RECORDING_TAIL_SECONDS = 45
 # Shown in the recorder's log when it connects.  Bump it with every change to the recorder,
 # the same way as the dashboard's VERSION: "v" + the date + a letter (a, b, c ...), the
 # letter starting again at "a" on a new day.
-AGENT_VERSION = "v20261201a"
+AGENT_VERSION = "v20261201b"
 TERMINAL_STATES = {
     'done', 'done_ts', 'cancelled', 'failed', 'error',
     'skipped_existing_better', 'skipped_too_short',
@@ -110,6 +110,12 @@ class AgentAPI:
             'lease_seconds': self.lease_seconds,
             'claim_ahead_seconds': int(claim_ahead_seconds),
         }).get('job')
+
+    def report_paused(self, reason):
+        """Check in without taking a job, saying why none is taken (the dashboard shows it on its warning bar)."""
+        self._request('POST', '/epg-web/api/agent/jobs/claim', {
+            'agent_id': self.agent_id, 'agent_version': AGENT_VERSION, 'lease_seconds': self.lease_seconds,
+            'claim_ahead_seconds': 0, 'paused': str(reason)[:200]})
 
     def filler_next(self):
         """An opening for a 24/7 capture, as the dashboard describes it, or None."""
@@ -1064,6 +1070,22 @@ def plex_mount_available(plex_root, marker=''):
     return not marker or (root / marker).exists()
 
 
+def recordings_folder_problem(cfg):
+    """None when the recorder's working folder (``local_recordings``) can be used, else a plain reason.
+
+    A folder on an external drive (``/Volumes/<name>/...``) is usable only while that drive is really mounted.  Otherwise
+    creating the folder would make a stand-in directory at that path, and macOS would then mount the real drive as
+    "<name> 1", with recordings landing on the internal disk without anyone noticing.
+    """
+    path = Path(os.path.expanduser(str(cfg.get('local_recordings') or '')))
+    parts = path.parts
+    if len(parts) >= 3 and parts[1] == 'Volumes':
+        volume = Path('/', parts[1], parts[2])
+        if not os.path.ismount(volume):
+            return f'the drive "{parts[2]}" holding the recordings folder is not mounted'
+    return None
+
+
 def _verified_copy(source, destination, progress_callback=None):
     """Copy source to destination atomically, verifying its final byte count."""
     destination = Path(destination)
@@ -1367,6 +1389,9 @@ def probe_incoming_stream(api, job, cfg, url, sleep=None):
 
 
 def process_job(api, job, cfg, adopt=None):
+    problem = recordings_folder_problem(cfg)
+    if problem:
+        raise RuntimeError(f'Not recorded: {problem}')
     local_dir = Path(os.path.expanduser(cfg['local_recordings']))
     local_dir.mkdir(parents=True, exist_ok=True)
     title_slug = safe_filename(job['title']).replace(' ', '_')
@@ -1896,15 +1921,38 @@ def run_agent(cfg, once=False):
     active = {}
     filler_worker, filler_asked = None, 0.0
     recovery_worker, recovery_asked = None, 0.0
-    try:
-        adopt_orphans(api, cfg, active)       # recordings still running from before this start
-    except Exception as exc:
-        print(f'[agent] could not adopt earlier recordings: {exc}', file=sys.stderr, flush=True)
+    adopted, paused_polls = False, 0
+
+    def adopt_now():
+        try:
+            adopt_orphans(api, cfg, active)       # recordings still running from before this start
+        except Exception as exc:
+            print(f'[agent] could not adopt earlier recordings: {exc}', file=sys.stderr, flush=True)
+    if not recordings_folder_problem(cfg):
+        adopt_now()
+        adopted = True
     while True:
         try:
             # Drop completed workers, then fill every available recording slot.
             active = {job_id: worker for job_id, worker in active.items()
                       if worker.is_alive()}
+            problem = recordings_folder_problem(cfg)
+            if problem:
+                # Take no job and start no capture while the recordings drive is missing; say so to the dashboard.
+                if once:
+                    raise RuntimeError(problem)
+                if paused_polls % 20 == 0:
+                    print(f'[agent] paused: {problem}; no recordings are taken until it is back', file=sys.stderr, flush=True)
+                paused_polls += 1
+                api.report_paused(problem)
+                time.sleep(float(cfg['poll_seconds']))
+                continue
+            if paused_polls:
+                print('[agent] the recordings folder is available again; resuming', flush=True)
+                paused_polls = 0
+            if not adopted:
+                adopt_now()
+                adopted = True
             while len(active) < max_workers:
                 job = api.claim(cfg['claim_ahead_seconds'])
                 if not job:

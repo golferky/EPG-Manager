@@ -33,6 +33,9 @@ START_GAP_SECONDS = 10.0     # a gap this long between blacks ends the break whe
 
 
 def captures_dir(cfg):
+    problem = recording_agent.recordings_folder_problem(cfg)
+    if problem:
+        raise RuntimeError(problem)
     path = Path(os.path.expanduser(cfg['local_recordings'])) / CAPTURE_DIRNAME
     path.mkdir(parents=True, exist_ok=True)
     return path

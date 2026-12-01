@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261201a"
+VERSION = "v20261201b"
 
 app = Flask(__name__)
 
@@ -11969,7 +11969,8 @@ _agent_seen = {'id': '', 'version': '', 'at': 0.0}
 def _note_agent_seen(data):
     _agent_seen.update({'id': str(data.get('agent_id', '')).strip()[:100],
                         'version': str(data.get('agent_version', '')).strip()[:40],
-                        'at': time.time()})
+                        'at': time.time(),
+                        'paused': str(data.get('paused') or '')[:200]})      # why the recorder takes no job, or ''
 
 RECORDER_STALE_SECONDS = 120          # the recorder checks in about every 10 s; this long without a word is not connected
 RECORDER_GRACE_SECONDS = 120          # after the dashboard itself starts, the recorder gets this long to check in
@@ -11992,8 +11993,10 @@ def _recorder_status(now, seen, started_at, waiting):
                 'severity': 'red' if waiting else 'amber'}
     ago = max(0.0, now - at)
     connected = ago <= RECORDER_STALE_SECONDS
+    paused = str(seen.get('paused') or '') if connected else ''
     return {'connected': connected, 'starting': False, 'seconds_ago': int(ago), 'version': seen.get('version', ''),
-            'waiting': waiting, 'severity': '' if connected else ('red' if waiting else 'amber')}
+            'waiting': waiting, 'paused': paused,
+            'severity': ('red' if waiting else 'amber') if (paused or not connected) else ''}
 
 
 @app.route('/epg-web/api/recorder-status')
@@ -12021,6 +12024,8 @@ def api_agent_claim():
     if not agent_id:
         return jsonify({'ok': False, 'error': 'agent_id is required'}), 400
     _note_agent_seen(data)
+    if data.get('paused'):
+        return jsonify({'ok': True, 'job': None, 'paused': True})      # a check-in only: it takes no job and says why
     lease_seconds = max(30, min(int(data.get('lease_seconds', 90)), 300))
     claim_ahead = max(30, min(int(data.get('claim_ahead_seconds', 300)), 1800))
     now = time.time()
@@ -14240,13 +14245,22 @@ async function loadRecorderBar() {
   try {
     const d = await (await fetch('/epg-web/api/recorder-status')).json();
     const bar = document.getElementById('recorder-bar');
-    if (d.connected) { bar.style.display = 'none'; return; }
+    if (d.connected && !d.paused) { bar.style.display = 'none'; return; }
     const red = d.severity === 'red';
     bar.style.background = red ? '#7f1d1d' : '#78350f';
     bar.style.color = red ? '#fecaca' : '#fde68a';
     bar.style.borderBottomColor = red ? '#b91c1c' : '#b45309';
     const heard = d.seconds_ago == null ? 'not heard from since the dashboard started'
       : 'last heard from ' + (d.seconds_ago >= 120 ? Math.round(d.seconds_ago / 60) + ' minutes' : d.seconds_ago + ' seconds') + ' ago';
+    if (d.paused) {
+      bar.style.background = red ? '#7f1d1d' : '#78350f'; bar.style.color = red ? '#fecaca' : '#fde68a';
+      bar.style.borderBottomColor = red ? '#b91c1c' : '#b45309';
+      document.getElementById('recorder-text').textContent = '⚠ The recorder is paused: ' + d.paused + '.'
+        + (d.waiting ? ' ' + d.waiting + ' booking' + (d.waiting === 1 ? '' : 's') + ' in the next 12 hours will not record until it is back.' : '')
+        + ' Check that the drive is connected and mounted on the Mac mini.';
+      bar.style.display = '';
+      return;
+    }
     document.getElementById('recorder-text').textContent = '⚠ The recorder is not connected (' + heard + ').'
       + (d.waiting ? ' ' + d.waiting + ' booking' + (d.waiting === 1 ? '' : 's') + ' in the next 12 hours will not record until it is back.' : '')
       + ' Check the Mac mini: is it unlocked after a restart, and is the recorder running?';
