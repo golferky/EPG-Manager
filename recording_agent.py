@@ -31,7 +31,7 @@ DEFAULT_RECORDING_TAIL_SECONDS = 45
 # Shown in the recorder's log when it connects.  Bump it with every change to the recorder,
 # the same way as the dashboard's VERSION: "v" + the date + a letter (a, b, c ...), the
 # letter starting again at "a" on a new day.
-AGENT_VERSION = "v20261201b"
+AGENT_VERSION = "v20261201c"
 TERMINAL_STATES = {
     'done', 'done_ts', 'cancelled', 'failed', 'error',
     'skipped_existing_better', 'skipped_too_short',
@@ -87,6 +87,7 @@ class AgentAPI:
         self.token = cfg['agent_token']
         self.agent_id = cfg['agent_id']
         self.lease_seconds = int(cfg['lease_seconds'])
+        self.cfg = cfg
 
     def _request(self, method, path, payload=None, timeout=30):
         body = json.dumps(payload).encode() if payload is not None else None
@@ -104,18 +105,25 @@ class AgentAPI:
         return self._request('GET', '/epg-web/api/agent/health')
 
     def claim(self, claim_ahead_seconds):
-        return self._request('POST', '/epg-web/api/agent/jobs/claim', {
+        payload = {
             'agent_id': self.agent_id,
             'agent_version': AGENT_VERSION,
             'lease_seconds': self.lease_seconds,
             'claim_ahead_seconds': int(claim_ahead_seconds),
-        }).get('job')
+        }
+        disks = disk_report(getattr(self, 'cfg', None) or {})
+        if disks:
+            payload['disks'] = disks             # free space on this Mac's disks, for the dashboard's Storage tab
+        return self._request('POST', '/epg-web/api/agent/jobs/claim', payload).get('job')
 
     def report_paused(self, reason):
         """Check in without taking a job, saying why none is taken (the dashboard shows it on its warning bar)."""
-        self._request('POST', '/epg-web/api/agent/jobs/claim', {
-            'agent_id': self.agent_id, 'agent_version': AGENT_VERSION, 'lease_seconds': self.lease_seconds,
-            'claim_ahead_seconds': 0, 'paused': str(reason)[:200]})
+        payload = {'agent_id': self.agent_id, 'agent_version': AGENT_VERSION, 'lease_seconds': self.lease_seconds,
+                   'claim_ahead_seconds': 0, 'paused': str(reason)[:200]}
+        disks = disk_report(getattr(self, 'cfg', None) or {})
+        if disks:
+            payload['disks'] = disks
+        self._request('POST', '/epg-web/api/agent/jobs/claim', payload)
 
     def filler_next(self):
         """An opening for a 24/7 capture, as the dashboard describes it, or None."""
@@ -1084,6 +1092,49 @@ def recordings_folder_problem(cfg):
         if not os.path.ismount(volume):
             return f'the drive "{parts[2]}" holding the recordings folder is not mounted'
     return None
+
+
+_disk_report_cache = {'at': 0.0, 'key': None, 'value': []}
+
+
+def disk_report(cfg, now=time.time):
+    """Free space on this Mac's disks as ``[{'label', 'total', 'free'}]``, for the dashboard's Storage tab.
+
+    The dashboard runs on the QNAP and cannot see this Mac's disks, so the recorder reports them with every check-in.  Two
+    entries: the recordings folder's volume (named after the drive when it is under /Volumes) and the internal disk; one
+    entry when they are the same disk.  ``total - free`` is the used space (an APFS volume shares its container's free
+    space, so ``used`` as the volume reports it would be too small).  Worked out at most every 30 s; a disk that cannot be
+    read is left out.
+    """
+    key = str(cfg.get('local_recordings') or '')
+    cache = _disk_report_cache
+    if cache['key'] == key and now() - cache['at'] < 30:
+        return cache['value']
+    entries, devices = [], {}
+    folder = Path(os.path.expanduser(key)) if key else None
+    wanted = []
+    if folder is not None and recordings_folder_problem(cfg) is None:
+        parts = folder.parts
+        name = parts[2] if len(parts) >= 3 and parts[1] == 'Volumes' else None
+        wanted.append((f'Mac mini \u2013 {name}' if name else 'Mac mini \u2013 recordings', folder))
+    wanted.append(('Mac mini \u2013 internal disk', Path('/')))
+    for label, path in wanted:
+        probe = path
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        try:
+            usage = shutil.disk_usage(probe)
+            device = os.stat(probe).st_dev
+        except OSError:
+            continue
+        if device in devices:                       # the recordings folder is on the internal disk
+            devices[device]['label'] = 'Mac mini \u2013 internal disk (recordings)'
+            continue
+        entry = {'label': label, 'total': int(usage.total), 'free': int(usage.free)}
+        devices[device] = entry
+        entries.append(entry)
+    cache.update({'at': now(), 'key': key, 'value': entries})
+    return entries
 
 
 def _verified_copy(source, destination, progress_callback=None):

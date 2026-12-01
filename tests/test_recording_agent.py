@@ -3812,3 +3812,53 @@ class RecordingsFolderOnAnExternalDriveTests(unittest.TestCase):
         self.assertEqual(api.paused, ["the drive is not mounted"] * 2)      # told the dashboard, twice, and took no job
         self.assertGreaterEqual(api.claims, 1)                               # jobs are taken again once it is back
         adopt.assert_called_once()                                           # recordings left running are adopted late, not lost
+
+
+class DiskReportTests(unittest.TestCase):
+    """The recorder reports its Mac's free disk space, since the dashboard on the QNAP cannot see it."""
+
+    def setUp(self):
+        recording_agent._disk_report_cache.update({"at": 0.0, "key": None, "value": []})
+
+    def _run(self, folder, devices, mounted=True, now=1000.0):
+        import types
+        usage = {"/": types.SimpleNamespace(total=228 * 2**30, free=31 * 2**30)}
+
+        def disk_usage(path):
+            return usage.get(str(path), types.SimpleNamespace(total=1800 * 2**30, free=1700 * 2**30))
+
+        def stat(path, *a, **k):
+            return types.SimpleNamespace(st_dev=devices(str(path)), st_mode=0o40755)
+        with mock.patch.object(recording_agent.shutil, "disk_usage", disk_usage), \
+             mock.patch.object(recording_agent.os, "stat", stat), \
+             mock.patch.object(recording_agent.os.path, "ismount", return_value=mounted), \
+             mock.patch.object(Path, "exists", return_value=True):
+            return recording_agent.disk_report({"local_recordings": folder}, now=lambda: now)
+
+    def test_an_external_drive_and_the_internal_disk_are_two_entries(self):
+        out = self._run("/Volumes/WD_Black SN7100 2TB/EPG Recordings", lambda p: 7 if p.startswith("/Volumes") else 1)
+        self.assertEqual([e["label"] for e in out],
+                         ["Mac mini – WD_Black SN7100 2TB", "Mac mini – internal disk"])
+        self.assertEqual(out[1]["total"] - out[1]["free"], 197 * 2**30)        # used = total - free, not the volume's own figure
+
+    def test_a_folder_on_the_internal_disk_is_one_entry_named_for_both(self):
+        out = self._run("/Users/x/Movies/Recordings", lambda p: 1)
+        self.assertEqual([e["label"] for e in out], ["Mac mini – internal disk (recordings)"])
+
+    def test_a_missing_drive_is_left_out_and_the_answer_is_kept_for_thirty_seconds(self):
+        out = self._run("/Volumes/WD_Black SN7100 2TB/EPG Recordings", lambda p: 1, mounted=False)
+        self.assertEqual([e["label"] for e in out], ["Mac mini – internal disk"])
+        again = recording_agent.disk_report({"local_recordings": "/Volumes/WD_Black SN7100 2TB/EPG Recordings"},
+                                            now=lambda: 1010.0)
+        self.assertIs(again, out)
+
+    def test_claim_and_paused_check_in_carry_the_disks(self):
+        api = recording_agent.AgentAPI({"server_url": "http://x.test", "agent_token": "t", "agent_id": "a",
+                                        "epg_url": "", "epg_user": "", "epg_pass": "", "lease_seconds": 90,
+                                        "local_recordings": "/Users/x/Movies/Recordings"})
+        sent = []
+        api._request = lambda method, path, payload=None, timeout=30: sent.append(payload) or {}
+        with mock.patch.object(recording_agent, "disk_report", return_value=[{"label": "d", "total": 10, "free": 4}]):
+            api.claim(300)
+            api.report_paused("no drive")
+        self.assertEqual([p["disks"] for p in sent], [[{"label": "d", "total": 10, "free": 4}]] * 2)
