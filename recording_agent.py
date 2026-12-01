@@ -31,7 +31,7 @@ DEFAULT_RECORDING_TAIL_SECONDS = 45
 # Shown in the recorder's log when it connects.  Bump it with every change to the recorder,
 # the same way as the dashboard's VERSION: "v" + the date + a letter (a, b, c ...), the
 # letter starting again at "a" on a new day.
-AGENT_VERSION = "v20261130a"
+AGENT_VERSION = "v20261201a"
 TERMINAL_STATES = {
     'done', 'done_ts', 'cancelled', 'failed', 'error',
     'skipped_existing_better', 'skipped_too_short',
@@ -1290,6 +1290,7 @@ PROBE_ATTEMPTS = 3
 PROBE_PAUSE_SECONDS = 20
 CONNECTION_CHECK_PAUSE_SECONDS = 15
 CONNECTION_WAIT_PAST_START_SECONDS = 120
+CONNECTION_WAIT_MIN_SECONDS = 120        # a booking taken up late (pressed after the airing began) still waits this long
 
 
 def provider_connections(cfg, provider, timeout=10):
@@ -1325,7 +1326,10 @@ def wait_for_free_connection(api, job, cfg, sleep=None, now=time.time):
         return True
     name = PROVIDER_NAMES[provider]
     sleep = sleep or heartbeat_sleep
-    deadline = float(job['start_ts']) + CONNECTION_WAIT_PAST_START_SECONDS
+    # Two minutes past the start, but never less than two minutes from now: a booking made after its airing began (Deliverance,
+    # Dec 1, 2:30 AM, pressed a few minutes in) used to find its deadline already passed and failed at once while a 24/7 capture
+    # that was about to step aside still held the connection.
+    deadline = max(float(job['start_ts']) + CONNECTION_WAIT_PAST_START_SECONDS, now() + CONNECTION_WAIT_MIN_SECONDS)
     while True:
         counts = provider_connections(cfg, provider)
         if counts is None or counts[0] < counts[1]:

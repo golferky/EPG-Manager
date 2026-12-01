@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261130e"
+VERSION = "v20261201a"
 
 app = Flask(__name__)
 
@@ -4169,6 +4169,27 @@ def _filler_yield_for_viewer():
                 break
         time.sleep(1)
     time.sleep(3)           # the provider takes a moment to release the connection
+
+
+def _filler_yield_for_booking(start_ts, provider):
+    """A PrimeStreams booking is made that starts now or within the capture margin: tell a running capture to stop at once.
+
+    The capture also works this out for itself from the bookings on its next status poll, but only a few seconds after the
+    fact; stopping it here means the recorder finds the connection already being handed back.  Does not wait.
+    """
+    if provider != 'primestreams':
+        return False
+    try:
+        margin = float(_filler_config()['filler_margin_minutes']) * 60
+        if float(start_ts) > time.time() + margin:
+            return False
+    except (TypeError, ValueError, KeyError):
+        return False
+    with _filler_lock:
+        if _filler_state['id'] is None:
+            return False
+        _filler_state['stop'] = True
+    return True
 
 
 @app.route('/epg-web/api/filler', methods=['GET', 'POST'])
@@ -11528,6 +11549,7 @@ def api_record():
     with _rec_lock:
         _recs[rec_id] = rec
         _rec_cancel_events[rec_id] = threading.Event()
+    stopped_capture = _filler_yield_for_booking(start_ts, rec['stream_provider'])      # a running 24/7 capture lets go now
     if origin != 'manual':
         print(f'[{origin}] booked "{title}" on {channel_name} for {_local_dt(start_ts).strftime("%a %-I:%M %p")}', flush=True)
     try:
@@ -11542,6 +11564,7 @@ def api_record():
         t.start()
     return jsonify({'ok': True, 'id': rec_id, 'channel': channel_name, 'start_ts': start_ts,
                     'source': rec['stream_provider'],
+                    'stopped_capture': bool(stopped_capture),
                     'overtime_cushion_minutes': overtime_cushion_seconds // 60,
                     'fallback_reason': stream_debug.get('fallback_reason', '')})
 
@@ -13884,6 +13907,7 @@ async function quickRecord(key, btnEl, confirmChannel=false) {
     const d = await r.json();
     if (d.ok && !d.error) {
       btnEl.textContent = '⏱';
+      btnEl.title = d.stopped_capture ? 'Queued. The 24/7 capture was using PrimeStreams and is being stopped to make room.' : 'Queued';
       _guideRecMap[key] = {status:'queued', autoUpgrade:false};
       refreshGuideForFilters();
     } else {
@@ -16167,7 +16191,8 @@ async function recordAiring(airing, title, button, allowCommercialMovie=false, y
     if (modalGeneration === _modalGeneration) {
       const overtime = Number(r.overtime_cushion_minutes || 0);
       reportRecordResult(r.dup ? `✅ "${title}" is already scheduled`
-        : `✅ "${title}" queued ${sourceText}` + (overtime ? ` — includes ${overtime} minutes for overtime` : ''), 'ok');
+        : `✅ "${title}" queued ${sourceText}` + (overtime ? ` — includes ${overtime} minutes for overtime` : '')
+          + (r.stopped_capture ? ' — the 24/7 capture was using PrimeStreams and is being stopped to make room' : ''), 'ok');
     }
     startRecPoll();
     refreshGuideRecMap().then(() => renderGuide());
