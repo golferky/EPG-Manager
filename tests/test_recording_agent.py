@@ -3630,9 +3630,9 @@ class PrimeStreamsConnectionCheckTests(unittest.TestCase):
     def test_eaglecast_is_checked_the_same_way_and_named_in_the_reason(self):
         api = mock.Mock()
         job = self._job(start=1000.0, provider="eaglecast")
+        clock = self._clock(1000.0 + 121)
         with mock.patch.object(recording_agent, "provider_connections", return_value=(1, 1)) as check:
-            ok = recording_agent.wait_for_free_connection(
-                api, job, self.CFG, sleep=lambda *a, **k: True, now=lambda: 1000.0 + 121)
+            ok = recording_agent.wait_for_free_connection(api, job, self.CFG, sleep=clock.sleep, now=clock.now)
         self.assertFalse(ok)
         self.assertEqual(check.call_args[0][1], "eaglecast")
         self.assertIn("Eaglecast already had 1 of 1", api.patient_heartbeat.call_args[1]["message"])
@@ -3646,17 +3646,50 @@ class PrimeStreamsConnectionCheckTests(unittest.TestCase):
         self.assertEqual(len(sleeps), 2)
         api.patient_heartbeat.assert_not_called()
 
+    class _clock:
+        """A clock that moves when the recorder sleeps."""
+        def __init__(self, t):
+            self.t, self.sleeps = t, 0
+
+        def now(self):
+            return self.t
+
+        def sleep(self, *args, **kwargs):
+            self.t += 15
+            self.sleeps += 1
+            return True
+
     def test_it_gives_up_two_minutes_past_the_start_and_says_why(self):
         api = mock.Mock()
         job = self._job(start=1000.0)
+        clock = self._clock(1000.0 - 300)              # picked up five minutes ahead: the deadline is the start plus two minutes
         with mock.patch.object(recording_agent, "provider_connections", return_value=(1, 1)):
-            ok = recording_agent.wait_for_free_connection(
-                api, job, self.CFG, sleep=lambda *a, **k: True, now=lambda: 1000.0 + 121)
+            ok = recording_agent.wait_for_free_connection(api, job, self.CFG, sleep=clock.sleep, now=clock.now)
         self.assertFalse(ok)
+        self.assertEqual(clock.t, 1000.0 + 120)         # gave up exactly two minutes past the start
         args, kwargs = api.patient_heartbeat.call_args
         self.assertEqual(args[1], "failed")
         self.assertIn("1 of 1 connection", kwargs["message"])
         self.assertNotIn("panel.invalid", kwargs["message"])
+
+    def test_a_booking_taken_up_late_still_waits_two_minutes_not_none(self):
+        """Pressed Record after the airing began: it used to fail at once because the deadline had already passed."""
+        api, clock = mock.Mock(), self._clock(1000.0 + 300)
+        counts = [(1, 1)] * 5 + [(0, 1)]                # the capture lets go after about a minute
+        with mock.patch.object(recording_agent, "provider_connections", side_effect=counts):
+            ok = recording_agent.wait_for_free_connection(api, self._job(start=1000.0), self.CFG,
+                                                          sleep=clock.sleep, now=clock.now)
+        self.assertTrue(ok)
+        self.assertEqual(clock.sleeps, 5)
+        api.patient_heartbeat.assert_not_called()
+
+    def test_a_booking_taken_up_late_gives_up_after_two_minutes_from_now(self):
+        api, clock = mock.Mock(), self._clock(1000.0 + 300)
+        with mock.patch.object(recording_agent, "provider_connections", return_value=(1, 1)):
+            ok = recording_agent.wait_for_free_connection(api, self._job(start=1000.0), self.CFG,
+                                                          sleep=clock.sleep, now=clock.now)
+        self.assertFalse(ok)
+        self.assertGreaterEqual(clock.t - (1000.0 + 300), recording_agent.CONNECTION_WAIT_MIN_SECONDS)
 
     def test_a_cancel_while_waiting_stops_it(self):
         api = mock.Mock()

@@ -7543,3 +7543,43 @@ class GuideRefreshesAfterABookingTests(unittest.TestCase):
         """) % code
         result = subprocess.run(["node", "-e", harness], capture_output=True, text=True)
         self.assertEqual(result.stdout.strip(), "ok", result.stderr)
+
+
+class BookingStopsARunningCaptureTests(unittest.TestCase):
+    """Pressing Record on PrimeStreams makes a running 24/7 capture let go of the connection, and says so."""
+
+    def setUp(self):
+        self.cfg = {"filler_margin_minutes": 8}
+        self.p = mock.patch.object(server, "_filler_config", return_value=dict(server.FILLER_DEFAULTS, **self.cfg))
+        self.p.start()
+        with server._filler_lock:
+            self.saved = dict(server._filler_state)
+            server._filler_state.update({"id": 7, "stop": False})
+
+    def tearDown(self):
+        self.p.stop()
+        with server._filler_lock:
+            server._filler_state.clear()
+            server._filler_state.update(self.saved)
+
+    def test_a_booking_starting_now_or_within_the_margin_stops_the_capture(self):
+        self.assertTrue(server._filler_yield_for_booking(time.time() - 120, "primestreams"))     # the airing already began
+        self.assertTrue(server._filler_state["stop"])
+        server._filler_state["stop"] = False
+        self.assertTrue(server._filler_yield_for_booking(time.time() + 5 * 60, "primestreams"))
+        self.assertTrue(server._filler_state["stop"])
+
+    def test_a_far_off_booking_or_another_provider_or_no_capture_changes_nothing(self):
+        self.assertFalse(server._filler_yield_for_booking(time.time() + 3 * 3600, "primestreams"))
+        self.assertFalse(server._filler_yield_for_booking(time.time() - 60, "eaglecast"))
+        self.assertFalse(server._filler_state["stop"])
+        server._filler_state["id"] = None
+        self.assertFalse(server._filler_yield_for_booking(time.time(), "primestreams"))
+
+    def test_the_record_endpoint_reports_it_and_the_page_shows_it(self):
+        source = inspect.getsource(server.api_record)
+        self.assertIn("stopped_capture = _filler_yield_for_booking(", source)
+        self.assertIn("'stopped_capture': bool(stopped_capture)", source)
+        page = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertGreaterEqual(page.count("stopped_capture"), 2)
+        self.assertIn("is being stopped to make room", page)
