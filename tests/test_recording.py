@@ -7583,3 +7583,47 @@ class BookingStopsARunningCaptureTests(unittest.TestCase):
         page = server.app.test_client().get("/epg-web").get_data(as_text=True)
         self.assertGreaterEqual(page.count("stopped_capture"), 2)
         self.assertIn("is being stopped to make room", page)
+
+
+class RecorderPausedForMissingDriveTests(unittest.TestCase):
+    """A recorder that cannot use its recordings drive checks in without taking a job, and the dashboard says so."""
+
+    def test_a_paused_check_in_takes_no_job_and_is_remembered(self):
+        temp = tempfile.mkdtemp()
+        db = os.path.join(temp, "guide.db")
+        server.ensure_guide_db(db)
+        cfg = {"guide_db_path": db, "recording_backend": "agent", "recording_agent_token": "tok"}
+        try:
+            with mock.patch.object(server, "load_config", side_effect=lambda: dict(cfg)), \
+                 mock.patch.object(server, "_guide_db_path", return_value=db):
+                server._init_recordings_table()
+                server._db_upsert_rec("p1", {"title": "A Film", "channel": "c", "channel_id": "c", "stream_id": "1",
+                                             "start_ts": time.time() + 60, "stop_ts": time.time() + 3600, "status": "queued",
+                                             "backend": "agent", "file": ""})
+                client = server.app.test_client()
+                headers = {"Authorization": "Bearer tok"}
+                body = {"agent_id": "a", "agent_version": "v9", "claim_ahead_seconds": 0, "paused": "the drive is not mounted"}
+                data = client.post("/epg-web/api/agent/jobs/claim", headers=headers, json=body).get_json()
+                self.assertIsNone(data["job"])
+                self.assertTrue(data["paused"])
+                self.assertEqual(server._agent_seen["paused"], "the drive is not mounted")
+                status = client.get("/epg-web/api/recorder-status").get_json()
+                self.assertTrue(status["connected"])
+                self.assertEqual(status["paused"], "the drive is not mounted")
+                self.assertEqual(status["severity"], "red")                 # a booking is waiting for it
+                job = client.post("/epg-web/api/agent/jobs/claim", headers=headers, json={
+                    "agent_id": "a", "claim_ahead_seconds": 600, "lease_seconds": 90}).get_json()["job"]
+                self.assertEqual(job["id"], "p1")                            # a normal claim takes it, and clears the pause
+                self.assertEqual(server._agent_seen["paused"], "")
+        finally:
+            import shutil
+            shutil.rmtree(temp, ignore_errors=True)
+
+    def test_status_function_and_page_carry_the_pause(self):
+        status = server._recorder_status(1000.0, {"at": 990.0, "version": "v1", "paused": "no drive"}, 0.0, 0)
+        self.assertTrue(status["connected"])
+        self.assertEqual((status["paused"], status["severity"]), ("no drive", "amber"))
+        ok = server._recorder_status(1000.0, {"at": 990.0, "version": "v1", "paused": ""}, 0.0, 2)
+        self.assertEqual((ok["paused"], ok["severity"]), ("", ""))
+        page = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertIn("The recorder is paused:", page)

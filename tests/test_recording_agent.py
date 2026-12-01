@@ -3736,3 +3736,79 @@ class WaitForDashboardTests(unittest.TestCase):
         source = inspect.getsource(recording_agent.run_agent)
         self.assertIn("wait_for_dashboard(api)", source)
         self.assertIn("api.health() if once", source)
+
+
+class RecordingsFolderOnAnExternalDriveTests(unittest.TestCase):
+    """The recorder must not record, or create a stand-in folder, while the drive holding its folder is not mounted."""
+
+    def test_only_a_folder_under_volumes_needs_its_drive_mounted(self):
+        for path in ("~/Movies/Recordings", "/Users/x/Recordings", "/tmp/rec"):
+            self.assertIsNone(recording_agent.recordings_folder_problem({"local_recordings": path}), path)
+        cfg = {"local_recordings": "/Volumes/WD_Black SN7100 2TB/EPG Recordings"}
+        with mock.patch.object(recording_agent.os.path, "ismount", return_value=False) as check:
+            problem = recording_agent.recordings_folder_problem(cfg)
+        self.assertIn("WD_Black SN7100 2TB", problem)
+        self.assertIn("not mounted", problem)
+        self.assertEqual(check.call_args[0][0], Path("/Volumes/WD_Black SN7100 2TB"))
+        with mock.patch.object(recording_agent.os.path, "ismount", return_value=True):
+            self.assertIsNone(recording_agent.recordings_folder_problem(cfg))
+
+    def test_a_job_is_refused_and_no_stand_in_folder_is_made(self):
+        cfg = {"local_recordings": "/Volumes/NoSuchDriveForTests/Rec"}
+        job = {"id": "j", "title": "A Film", "start_ts": 1000, "stop_ts": 2000, "stream_id": "1"}
+        with self.assertRaises(RuntimeError) as caught:
+            recording_agent.process_job(mock.Mock(), job, cfg)
+        self.assertIn("Not recorded", str(caught.exception))
+        self.assertFalse(recording_agent.os.path.exists("/Volumes/NoSuchDriveForTests"))
+
+    def test_a_24_7_capture_is_refused_too(self):
+        import filler
+        with self.assertRaises(RuntimeError):
+            filler.captures_dir({"local_recordings": "/Volumes/NoSuchDriveForTests/Rec"})
+        self.assertFalse(recording_agent.os.path.exists("/Volumes/NoSuchDriveForTests"))
+
+    def test_the_agent_pauses_says_so_and_resumes_when_the_drive_is_back(self):
+        class Stop(BaseException):
+            pass
+
+        class Api:
+            def __init__(self, cfg):
+                self.paused, self.claims = [], 0
+
+            def health(self):
+                return {"recording_backend": "agent"}
+
+            def report_paused(self, reason):
+                self.paused.append(reason)
+
+            def claim(self, ahead):
+                self.claims += 1
+                return None
+        holder = {}
+
+        def make_api(cfg):
+            holder["api"] = Api(cfg)
+            return holder["api"]
+        import itertools
+        # the first answer is the check at start; the next two are paused polls; then the drive is back
+        problems = itertools.chain(["the drive is not mounted"] * 3, itertools.repeat(None))
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) >= 5:
+                raise Stop()
+        cfg = {"max_concurrent_recordings": 2, "poll_seconds": 1, "claim_ahead_seconds": 300, "local_recordings": "/tmp/x"}
+        with mock.patch.object(recording_agent, "AgentAPI", make_api), \
+             mock.patch.object(recording_agent, "wait_for_dashboard", lambda api: api.health()), \
+             mock.patch.object(recording_agent, "recordings_folder_problem", lambda c: next(problems)), \
+             mock.patch.object(recording_agent, "adopt_orphans") as adopt, \
+             mock.patch.object(recording_agent, "start_filler_recovery", return_value=None), \
+             mock.patch.object(recording_agent, "maybe_start_filler", return_value=None), \
+             mock.patch.object(recording_agent.time, "sleep", sleep):
+            with self.assertRaises(Stop):
+                recording_agent.run_agent(cfg)
+        api = holder["api"]
+        self.assertEqual(api.paused, ["the drive is not mounted"] * 2)      # told the dashboard, twice, and took no job
+        self.assertGreaterEqual(api.claims, 1)                               # jobs are taken again once it is back
+        adopt.assert_called_once()                                           # recordings left running are adopted late, not lost
