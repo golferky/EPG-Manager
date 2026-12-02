@@ -41,5 +41,14 @@ class Decide(unittest.TestCase):
         self.assertEqual(ia.pick_filed(['a', 'b'], {'a': 1, 'b': 5}), 'b')
 
 
+class Retry(unittest.TestCase):
+    def test_retries_bad_json_only(self):
+        replies = iter([{'error': 'the answer was not valid JSON'}, {'season': 1, 'episode': 2}])
+        self.assertEqual(ia.ask_with_retry(lambda: next(replies))['season'], 1)
+        calls = []
+        ia.ask_with_retry(lambda: calls.append(1) or {'error': 'claude stopped with code 1'})
+        self.assertEqual(len(calls), 1)
+
+
 if __name__ == '__main__':
     unittest.main()

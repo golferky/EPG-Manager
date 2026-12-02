@@ -12,7 +12,7 @@ How it decides (a guess is never filed on one answer alone):
     All alike = repeats, which support each other.  Unlike (under 0.7) = a conflict: none of them is filed.
   * SURE = Claude said "high" and there is no conflict, or "medium" and a repeat of it was said "high".
   * ``--apply`` files each sure episode once in ``<TV>/<Show>/Season NN/``; extra repeats are MOVED to a ``Repeats`` folder
-    beside the holding folder's videos (never deleted); an episode already in Plex is left alone.  The rest stay held and
+    beside the holding folder's videos (never deleted); an episode already in Plex is not touched there: its held video(s) are MOVED to an ``Already in Plex`` folder (never deleted).  The rest stay held and
     are listed with Claude's evidence and runner-up so they can be checked by eye (then --accept with identify_episodes.py).
 What leaves the Mac: transcripts and the episode list go to Claude.  Nothing is deleted or overwritten.
 """
@@ -76,6 +76,16 @@ def decide(answers, transcripts):
     return out
 
 
+def ask_with_retry(ask_once, tries=3):
+    """Ask again when the answer was not usable JSON (Claude sometimes puts an unescaped quote in its evidence)."""
+    answer = {}
+    for _ in range(tries):
+        answer = ask_once()
+        if 'error' not in answer or 'JSON' not in str(answer.get('error')):
+            break
+    return answer
+
+
 def pick_filed(names, sizes):
     """Which of the repeats of one episode to file: the largest file (a cut-short copy is smaller), then the name."""
     return sorted(names, key=lambda n: (-sizes.get(n, 0), n))[0]
@@ -132,8 +142,8 @@ def main(argv=None):
             omdb = []
         episodes = merge_episodes(tmdb, omdb)
         for i, name in enumerate(todo, 1):
-            answer = (ace.ask_cli(model, args.show, episodes, transcripts[name]) if via == 'cli'
-                      else ace.ask(key, model, args.show, episodes, transcripts[name]))
+            answer = ask_with_retry(lambda: (ace.ask_cli(model, args.show, episodes, transcripts[name]) if via == 'cli'
+                                             else ace.ask(key, model, args.show, episodes, transcripts[name])))
             print('[%d/%d] %s -> %s' % (i, len(todo), name, answer.get('error') or '%s (%s)' % (ace.code(answer) or '?', answer.get('confidence', '?'))))
             if 'error' not in answer:
                 answers[name] = answer
@@ -180,7 +190,12 @@ def main(argv=None):
             continue
         dest = os.path.join(show_dir, 'Season %02d' % int(ep['season']), ne.target_name(args.show, ep))
         if os.path.exists(dest):
-            print('SKIPPED (already in Plex): %s' % dest)
+            print('ALREADY IN PLEX: %s' % dest)
+            aside = os.path.join(folder, 'Already in Plex')
+            os.makedirs(aside, exist_ok=True)
+            for extra in by_code[code]:
+                shutil.move(os.path.join(folder, extra), os.path.join(aside, extra))
+                print('   moved to Already in Plex (not deleted): %s' % extra)
             continue
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         shutil.move(os.path.join(folder, name), dest)
