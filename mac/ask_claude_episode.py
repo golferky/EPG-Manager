@@ -37,6 +37,7 @@ import similar_episodes as se  # noqa: E402
 
 API = 'https://api.anthropic.com/v1/messages'
 DEFAULT_MODEL = 'claude-sonnet-5-5'
+CLAUDE = 'claude'           # the full path when it is not on PATH (the recorder runs with a short one)
 MAX_WORDS = 5000            # of a transcript; a 22 minute episode is about 3500 words
 
 SYSTEM = ("You identify which episode of a TV show a transcript comes from. The transcript is automatic speech "
@@ -91,7 +92,7 @@ def ask_cli(model, show, episodes, transcript, run=None):
     """The same question through the Claude Code command line (``claude -p``), which uses the signed-in account."""
     text = SYSTEM + '\n\n' + prompt(show, episodes, transcript)
     try:
-        done = (run or subprocess.run)(['claude', '-p', '--model', model], input=text, capture_output=True,
+        done = (run or subprocess.run)([CLAUDE, '-p', '--model', model], input=text, capture_output=True,
                                        text=True, timeout=300)
     except Exception as exc:
         return {'error': 'could not run claude (%s)' % exc.__class__.__name__}

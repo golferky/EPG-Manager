@@ -17,7 +17,7 @@ import recording_agent  # noqa: E402
 def make_cfg(root):
     return {"local_recordings": str(Path(root) / "rec"), "ffmpeg": "ffmpeg", "epg_url": "http://panel.invalid:826",
             "epg_user": "u", "epg_pass": "p", "plex_tv_path": str(Path(root) / "Plex" / "TV Shows"),
-            "server_url": "http://dash.invalid", "plex_mount_marker": ""}
+            "server_url": "http://dash.invalid", "plex_mount_marker": "", "auto_identify": False}
 
 
 class Clock:
@@ -440,3 +440,32 @@ class FilmCaptureTests(unittest.TestCase):
             line.poll()
         self.assertEqual(fetch.call_count, 2)
         self.assertEqual(len(filler.load_titles(str(path)[:-len(filler.TITLES_SUFFIX)])), 2)
+
+
+class NameHeldEpisodesTests(unittest.TestCase):
+    def test_runs_the_batch_naming_and_reports_what_it_filed(self):
+        import identify_all
+        result = {"code": 0, "asked": 3, "filed": 2, "already": 1, "review": 1, "error": ""}
+        lines = []
+        with mock.patch.object(identify_all, "run", return_value=result) as run:
+            filed, notes = filler.name_held_episodes({"server_url": "http://x", "needs_episode_path": "/h"}, "Show", True,
+                                                     log=lines.append)
+        self.assertEqual((filed, notes), (2, []))
+        self.assertTrue(run.call_args.kwargs["apply_it"])
+        self.assertTrue(any("filed 2" in line for line in lines))
+
+    def test_a_usage_limit_leaves_things_held_and_says_so(self):
+        import identify_all
+        result = {"code": 0, "asked": 0, "filed": 0, "already": 0, "review": 5, "error": "claude stopped with code 1: limit"}
+        with mock.patch.object(identify_all, "run", return_value=result):
+            filed, notes = filler.name_held_episodes({"server_url": "http://x"}, "Show", True, log=lambda *a: None)
+        self.assertEqual(filed, 0)
+        self.assertIn("stopped", notes[0])
+
+    def test_nothing_runs_when_plex_is_not_mounted_or_it_crashes(self):
+        import identify_all
+        self.assertEqual(filler.name_held_episodes({}, "Show", False)[0], 0)
+        with mock.patch.object(identify_all, "run", side_effect=RuntimeError("boom")):
+            filed, notes = filler.name_held_episodes({"server_url": "http://x"}, "Show", True, log=lambda *a: None)
+        self.assertEqual(filed, 0)
+        self.assertIn("boom", notes[0])
