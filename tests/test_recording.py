@@ -7731,3 +7731,71 @@ class RerecordCommercialFreeOnlyTests(unittest.TestCase):
     def test_an_episode_may_use_an_ad_channel(self):
         candidate, _ = self._search("Columbo", [("1", "CA: BBC AMERICA")], True)
         self.assertEqual(candidate["channel"], "CA: BBC AMERICA")
+
+
+class FillerEpisodeListAndPlannerTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.db = os.path.join(tempfile.mkdtemp(), "g.db")
+        conn = sqlite3.connect(self.db)
+        conn.execute("""CREATE TABLE filler_captures (id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id TEXT, channel TEXT,
+            stream_id TEXT, show TEXT, start_ts REAL, until_ts REAL, status TEXT, seconds INTEGER, drops INTEGER,
+            episodes INTEGER, filed INTEGER, held INTEGER, file TEXT, note TEXT, finished_ts REAL, episode_list TEXT)""")
+        conn.commit(); conn.close()
+        patcher = mock.patch.object(server, "_guide_db_path", return_value=self.db)
+        patcher.start(); self.addCleanup(patcher.stop)
+
+    def _add(self, **kw):
+        row = dict(channel="EVERYBODY LOVES RAYMOND", show="Everybody Loves Raymond", start_ts=1000.0, until_ts=9000.0,
+                   status="done", seconds=3600, episodes=2, filed=1, held=1)
+        row.update(kw)
+        conn = sqlite3.connect(self.db)
+        conn.execute("INSERT INTO filler_captures (channel, show, start_ts, until_ts, status, seconds, episodes, filed, held) "
+                     "VALUES (:channel,:show,:start_ts,:until_ts,:status,:seconds,:episodes,:filed,:held)", row)
+        conn.commit(); conn.close()
+
+    def test_the_episode_list_is_cleaned_to_plain_entries(self):
+        cleaned = server._clean_episode_list([{"when": "07:33", "code": "S03E05", "title": "The Visit", "state": "filed"},
+                                              {"when": "x", "state": "weird"}, "junk"])
+        self.assertEqual(cleaned[0]["state"], "filed")
+        self.assertEqual(cleaned[1]["state"], "held")
+        self.assertEqual(len(cleaned), 2)
+        self.assertEqual(server._clean_episode_list(None), [])
+
+    def test_a_capture_is_a_planner_block_on_primestreams_and_never_a_clash(self):
+        self._add()
+        items = server._plan_capture_items(0, 86400, now=5000.0)
+        self.assertEqual(len(items), 1)
+        self.assertEqual((items[0]["provider"], items[0]["status"], items[0]["conflict"]), ("primestreams", "capture", False))
+        self.assertEqual(items[0]["stop_ts"], 1000.0 + 3600)
+        self.assertIn("2 episode(s), 1 in Plex, 1 held", items[0]["reason"])
+
+    def test_failed_captures_only_with_show_all_and_other_days_are_left_out(self):
+        self._add(status="failed", seconds=60, episodes=0, filed=0, held=0)
+        self.assertEqual(server._plan_capture_items(0, 86400, show_all=False, now=5000.0), [])
+        self.assertEqual(len(server._plan_capture_items(0, 86400, show_all=True, now=5000.0)), 1)
+        self._add(start_ts=500000.0, until_ts=509000.0)
+        self.assertEqual(len(server._plan_capture_items(0, 86400, show_all=True, now=5000.0)), 1)   # the later day's one is not here
+
+    def test_a_running_capture_extends_to_now(self):
+        self._add(status="running", seconds=None, episodes=None, filed=None, held=None)
+        item = server._plan_capture_items(0, 86400, now=4000.0)[0]
+        self.assertEqual(item["stop_ts"], 4000.0)
+        self.assertIn("capturing now", item["reason"])
+
+    def test_finish_stores_the_episode_list_and_history_returns_it(self):
+        import tempfile        # its own database, with the column
+        db = os.path.join(tempfile.mkdtemp(), "g.db")
+        conn = sqlite3.connect(db)
+        conn.execute("""CREATE TABLE filler_captures (id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id TEXT, channel TEXT,
+            stream_id TEXT, show TEXT, start_ts REAL, until_ts REAL, status TEXT, seconds INTEGER, drops INTEGER,
+            episodes INTEGER, filed INTEGER, held INTEGER, file TEXT, note TEXT, finished_ts REAL, episode_list TEXT)""")
+        conn.execute("INSERT INTO filler_captures (id, channel, show, start_ts, until_ts, status) VALUES (7,'C','S',1,2,'running')")
+        conn.commit(); conn.close()
+        with mock.patch.object(server, "_guide_db_path", return_value=db), \
+             mock.patch.object(server, "_agent_authorized", return_value=True):
+            client = server.app.test_client()
+            client.post("/epg-web/api/agent/filler/7/finish", json={"status": "done", "seconds": 60, "episodes": 1, "filed": 1, "held": 0,
+                        "episode_list": [{"when": "07:33", "code": "S03E05", "title": "The Visit", "state": "filed"}]})
+            history = client.get("/epg-web/api/filler").get_json()["history"]
+        self.assertEqual(history[0]["episode_list"][0]["title"], "The Visit")
