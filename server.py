@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261202b"
+VERSION = "v20261202c"
 
 app = Flask(__name__)
 
@@ -11522,6 +11522,17 @@ def api_record():
             'ok': False, 'year_mismatch': True, 'guide_year': guide_year,
             'error': (f'This airing of "{title}" is the {guide_year} film, not the {requested_year} one. '
                       'It was not scheduled.')}), 409
+    # The guide gave no year for this airing (a provider channel with no Schedules Direct listing) but the caller
+    # named one: check it against the film found by title and running time.  Death Wish (1974) was on Wanted and the
+    # 2018 film's airing was booked for it because the airing carried no year to disagree with.
+    if (requested_year and not guide_year and not is_series_request and not is_sports_request
+            and (stop_ts - start_ts) >= 60 * 60):
+        found_year = _film_year_by_title(title, (stop_ts - start_ts) / 60)
+        if found_year and abs(int(requested_year) - int(found_year)) > 1:
+            return jsonify({
+                'ok': False, 'year_mismatch': True, 'guide_year': found_year,
+                'error': (f'The running time of this airing of "{title}" fits the {found_year} film, not the '
+                          f'{requested_year} one. It was not scheduled.')}), 409
     # A film can be recorded privately (straight into the private folder, never into Plex):
     # because this recording was asked to be, or because the Wanted film is marked private.
     # Only films: TV episodes always go to the TV library.
