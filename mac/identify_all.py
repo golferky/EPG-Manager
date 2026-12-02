@@ -47,16 +47,28 @@ def decide(answers, transcripts):
     out = {n: {'code': '', 'status': 'none', 'why': str(a.get('error') or 'no answer')[:120]} for n, a in answers.items()}
     for code, names in groups.items():
         names = sorted(names)
-        low = min([se.cosine(vectors[a], vectors[b]) for i, a in enumerate(names) for b in names[i + 1:]] or [1.0])
-        conflict = low < DIFFERENT
-        high = [n for n in names if str(answers[n].get('confidence', '')).lower() == 'high']
+        sim = lambda a, b: se.cosine(vectors[a], vectors[b])
+        # Videos given the same episode that say the same things form a cluster (repeats of each other).
+        clusters = []
+        for name in names:
+            for cluster in clusters:
+                if any(sim(name, other) >= SAME for other in cluster):
+                    cluster.append(name)
+                    break
+            else:
+                clusters.append([name])
+        clusters.sort(key=len, reverse=True)
+        trusted = clusters[0] if len(clusters[0]) > 1 and (len(clusters) == 1 or len(clusters[1]) < len(clusters[0])) else []
+        if len(names) == 1:
+            trusted = names
         for name in names:
             conf = str(answers[name].get('confidence', '')).lower()
-            if conflict:
-                status, why = 'review', 'videos given %s do not match each other (lowest %.2f)' % (code, low)
+            if len(names) > 1 and name not in trusted:
+                low = min(sim(name, other) for other in names if other != name)
+                status, why = 'review', 'does not match the other videos given %s (lowest %.2f)' % (code, low)
             elif conf == 'high':
-                status, why = 'sure', 'high confidence' + (' and %d repeat(s) agree' % (len(names) - 1) if len(names) > 1 else '')
-            elif conf == 'medium' and high and len(names) > 1:
+                status, why = 'sure', 'high confidence' + (' and %d repeat(s) agree' % (len(trusted) - 1) if len(trusted) > 1 else '')
+            elif conf == 'medium' and any(str(answers[n].get('confidence', '')).lower() == 'high' for n in trusted if n != name):
                 status, why = 'sure', 'medium, but a repeat of it was high'
             else:
                 status, why = 'review', 'confidence %s' % (conf or '?')

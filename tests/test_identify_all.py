@@ -28,6 +28,11 @@ class Decide(unittest.TestCase):
         d = ia.decide({'a.mp4': ans(1, 2, 'high'), 'c.mp4': ans(1, 2, 'high')}, {'a.mp4': A, 'c.mp4': C})
         self.assertEqual({v['status'] for v in d.values()}, {'review'})
 
+    def test_odd_one_out_does_not_block_repeats(self):
+        d = ia.decide({'a.mp4': ans(1, 2, 'high'), 'b.mp4': ans(1, 2, 'high'), 'c.mp4': ans(1, 2, 'high')},
+                      {'a.mp4': A, 'b.mp4': B, 'c.mp4': C})
+        self.assertEqual((d['a.mp4']['status'], d['b.mp4']['status'], d['c.mp4']['status']), ('sure', 'sure', 'review'))
+
     def test_error_is_none(self):
         d = ia.decide({'a.mp4': {'error': 'x'}}, {'a.mp4': A})
         self.assertEqual(d['a.mp4']['status'], 'none')
