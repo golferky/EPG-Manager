@@ -19,6 +19,7 @@ What leaves the Mac: transcripts and the episode list go to Claude.  Nothing is 
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 
@@ -86,6 +87,30 @@ def ask_with_retry(ask_once, tries=3):
     return answer
 
 
+def parse_accept(text):
+    """{'2026-11-28_1503': 'S07E02'} from '2026-11-28_1503=S07E02,2026-12-01_0517=S05E09'."""
+    found = {}
+    for part in [p for p in str(text or '').split(',') if p.strip()]:
+        stamp, _eq, code = part.strip().partition('=')
+        code = code.strip().upper()
+        if not re.fullmatch(r'S\d{2}E\d{2}', code) or not stamp.strip():
+            raise ValueError('use STAMP=SxxEyy, for example 2026-11-28_1503=S07E02 (got %r)' % part)
+        found[stamp.strip()] = code
+    return found
+
+
+def apply_accepted(decided, files, accepted):
+    """Mark the videos with these stamps as sure with the episode you checked by eye.  Returns the stamps not found."""
+    missing = []
+    for stamp, code in accepted.items():
+        names = [n for n in files if ace.stamp_of(n) == stamp]
+        if not names:
+            missing.append(stamp)
+        for name in names:
+            decided[name] = {'code': code, 'status': 'sure', 'why': 'accepted by you'}
+    return missing
+
+
 def pick_filed(names, sizes):
     """Which of the repeats of one episode to file: the largest file (a cut-short copy is smaller), then the name."""
     return sorted(names, key=lambda n: (-sizes.get(n, 0), n))[0]
@@ -113,7 +138,7 @@ def holding_for(cfg, show, holding=''):
     return folder
 
 
-def run(show, folder, cfg, server, apply_it=False, model='', via='auto', limit=0, redo=False, say=print):
+def run(show, folder, cfg, server, apply_it=False, model='', via='auto', limit=0, redo=False, say=print, accept=None):
     """Ask about every held video not yet answered, decide, and (apply_it) file the sure ones.
 
     Returns {'code': 0 ok / 1 no folder / 2 no way to ask, 'asked', 'filed', 'already', 'review', 'error'}; ``say`` gets
@@ -167,6 +192,8 @@ def run(show, folder, cfg, server, apply_it=False, model='', via='auto', limit=0
                 break
 
     decided = decide({n: a for n, a in answers.items() if n in files}, transcripts)
+    for stamp in apply_accepted(decided, files, accept or {}):
+        say('NOTE: no held video has the stamp %s' % stamp)
     sizes = {n: os.path.getsize(os.path.join(folder, n)) for n in files}
     by_code = {}
     for name, d in decided.items():
@@ -235,12 +262,18 @@ def main(argv=None):
     parser.add_argument('--via', choices=['auto', 'cli', 'api'], default='auto')
     parser.add_argument('--limit', type=int, default=0, help='ask about at most N videos not yet answered')
     parser.add_argument('--redo', action='store_true', help='ask again about videos already answered')
+    parser.add_argument('--accept', default='', help='videos you checked by eye, filed as that episode: 2026-11-28_1503=S07E02,...')
     parser.add_argument('--apply', action='store_true', help='file the sure ones in Plex')
     args = parser.parse_args(argv)
+    try:
+        accept = parse_accept(args.accept)
+    except ValueError as exc:
+        print(exc)
+        return 2
     from recording_agent import load_config
     cfg = load_config(os.path.expanduser(args.config))
     folder = holding_for(cfg, args.show, args.holding)
-    return run(args.show, folder, cfg, args.server, args.apply, args.model, args.via, args.limit, args.redo)['code']
+    return run(args.show, folder, cfg, args.server, args.apply, args.model, args.via, args.limit, args.redo, accept=accept)['code']
 
 
 if __name__ == '__main__':

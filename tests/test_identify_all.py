@@ -50,5 +50,20 @@ class Retry(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
 
+class Accept(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(ia.parse_accept('2026-11-28_1503=s07e02, 2026-12-01_0517=S05E09'),
+                         {'2026-11-28_1503': 'S07E02', '2026-12-01_0517': 'S05E09'})
+        with self.assertRaises(ValueError):
+            ia.parse_accept('2026-11-28_1503=7x2')
+
+    def test_accepted_overrides_a_conflict_and_reports_unknown_stamps(self):
+        files = ['Show - 2026-11-28_1503.mp4', 'Show - 2026-11-28_1503 (2).mp4']
+        decided = {files[0]: {'code': 'S07E02', 'status': 'review', 'why': 'conflict'}}
+        missing = ia.apply_accepted(decided, files, {'2026-11-28_1503': 'S07E02', '2026-01-01_0000': 'S01E01'})
+        self.assertEqual(missing, ['2026-01-01_0000'])
+        self.assertEqual({decided[n]['status'] for n in files}, {'sure'})
+
+
 if __name__ == '__main__':
     unittest.main()
