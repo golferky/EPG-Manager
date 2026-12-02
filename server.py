@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261202c"
+VERSION = "v20261202d"
 
 app = Flask(__name__)
 
@@ -8074,6 +8074,70 @@ def _expire_missed_bookings(now=None):
     return len(ids)
 
 
+YEAR_RECHECK_MIN_LEAD_SECONDS = 600      # a booking starting sooner than this is left to the recorder
+
+
+def _drop_wrong_year_bookings(apply_it=True, now=None):
+    """Queued FILM bookings whose year the guide now contradicts are not recorded.
+
+    A booking can be made while the guide holds no year for the airing (the IPTV provider's own listing reaches further
+    ahead than Schedules Direct), and Schedules Direct's listing, with the film's year, arrives later.  Death Wish (1974)
+    on Wanted was booked on the 2018 film's airing that way.  Every booking still ahead is checked against the guide's
+    year as it is now (`_guide_year_for_airing`, the same rule a new booking has to pass: a difference of one year is the
+    same film).  A booking you made by hand is left alone, and so is one starting within ten minutes.  What is dropped
+    is marked failed with the reason; the Wanted pass then looks for a right airing.  Returns the list of dropped
+    bookings (listed only, unless ``apply_it``).
+    """
+    now = time.time() if now is None else now
+    found = []
+    try:
+        conn = sqlite3.connect(_guide_db_path(), timeout=10)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT rec_id, title, channel, channel_id, start_ts, year, origin FROM recordings "
+            "WHERE status IN ('queued','scheduled') AND start_ts>? AND COALESCE(year,'')!='' "
+            "AND season_num IS NULL AND episode_num IS NULL AND COALESCE(is_series,0)=0",
+            (now + YEAR_RECHECK_MIN_LEAD_SECONDS,)).fetchall()
+        conn.close()
+    except sqlite3.Error as exc:
+        print(f'[year-check] {exc}')
+        return found
+    guide_db = _guide_db_path()
+    for row in rows:
+        if (row['origin'] or '') == 'manual':
+            continue
+        booked = _clean_year(row['year'])
+        guide_year = _guide_year_for_airing(guide_db, row['channel_id'], row['title'], row['start_ts'])
+        if booked and guide_year and abs(int(booked) - int(guide_year)) > 1:
+            found.append({'id': row['rec_id'], 'title': row['title'], 'channel': row['channel'],
+                          'start_ts': row['start_ts'], 'booked_year': booked, 'guide_year': guide_year,
+                          'when': _local_dt(float(row['start_ts'])).strftime('%a %-I:%M %p'),
+                          'reason': (f'Not recorded: the guide now says this airing of "{row["title"]}" is the '
+                                     f'{guide_year} film, not the {booked} one')})
+    if apply_it and found:
+        conn = sqlite3.connect(_guide_db_path(), timeout=10)
+        conn.execute('PRAGMA busy_timeout=10000')
+        for item in found:
+            conn.execute("UPDATE recordings SET status='failed', failure_reason=? WHERE rec_id=? "
+                         "AND status IN ('queued','scheduled')", (item['reason'], item['id']))
+        conn.commit()
+        conn.close()
+        with _rec_lock:
+            for item in found:
+                rec = _recs.get(item['id'])
+                if rec:
+                    rec.update({'status': 'failed', 'failure_reason': item['reason']})
+    return found
+
+
+@app.route('/epg-web/api/recording-year-check', methods=['POST'])
+def api_recording_year_check():
+    """``{}`` lists the queued film bookings whose year the guide now contradicts; ``{"apply": true}`` drops them."""
+    apply_it = (request.json or {}).get('apply') is True
+    found = _drop_wrong_year_bookings(apply_it)
+    return jsonify({'applied': apply_it, 'bookings': found})
+
+
 def _auto_record_wanted_loop():
     """Look for new Wanted airings every half hour, so a film added to Wanted is picked up soon."""
     time.sleep(90)
@@ -8085,6 +8149,11 @@ def _auto_record_wanted_loop():
         except Exception as exc:
             print(f'[recdb] missed-booking cleanup error: {exc}')
         _move_bookings_past_expiry()
+        try:                      # a booking made before the guide knew the film's year may now be the wrong film
+            for item in _drop_wrong_year_bookings(True):
+                print(f"[year-check] not recording {item['title']!r} ({item['when']}): {item['reason']}")
+        except Exception as exc:
+            print(f'[year-check] error: {exc}')
         try:
             _auto_record_wanted()
         except Exception as exc:
