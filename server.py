@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261201c"
+VERSION = "v20261202a"
 
 app = Flask(__name__)
 
@@ -7292,6 +7292,10 @@ def _best_incomplete_rerecord(title, expected_seconds):
         return None, {'error': str(exc)}
 
     reliability = _channel_recording_reliability()
+    # A FILM is re-recorded only from a commercial-free English channel (a copy with ads is not wanted: Galaxy Quest on
+    # BBC America was offered); an episode of a series keeps any channel, as TV shows normally air with ads.
+    films_only_clean = not _title_is_series(title)
+    skipped_ads = 0
     candidates = []
     for row in rows:
         try:
@@ -7301,6 +7305,9 @@ def _best_incomplete_rerecord(title, expected_seconds):
             continue
         channel_id, channel = row['channel_id'], row['channel_name'] or row['channel_id']
         if (stop - start) < expected_seconds * 0.90:
+            continue
+        if films_only_clean and not _is_rerecord_channel(channel):
+            skipped_ads += 1
             continue
         if (_is_foreign_recording_feed(channel)
                 or _is_automatic_recording_quarantined_channel(channel)):
@@ -7325,6 +7332,8 @@ def _best_incomplete_rerecord(title, expected_seconds):
                       -start),
         })
     if not candidates:
+        if skipped_ads:
+            return None, {'error': 'Only airings on channels with commercials were found; none is commercial-free yet'}
         return None, {'error': 'No verified, recordable future airing was found yet'}
     return max(candidates, key=lambda item: item['score']), {}
 

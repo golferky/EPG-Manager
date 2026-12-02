@@ -7694,3 +7694,40 @@ class MacMiniDisksOnTheStorageTabTests(unittest.TestCase):
             shutil.rmtree(temp, ignore_errors=True)
         entry = [d for d in data["disks"] if d["label"] == "NAS volume CACHEDEV2"][0]
         self.assertEqual((entry["total"], entry["free"], entry["pct"]), (4 * 10**12, 10**12, 75.0))
+
+
+class RerecordCommercialFreeOnlyTests(unittest.TestCase):
+    """A film is re-recorded only from a commercial-free channel (Galaxy Quest was offered on BBC America)."""
+
+    def _search(self, title, channels, is_series):
+        import tempfile
+        from datetime import datetime, timedelta, timezone
+        db = os.path.join(tempfile.mkdtemp(), "g.db")
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE guide (title, channel_id, channel_name, start_utc, end_utc)")
+        conn.execute("CREATE TABLE recordings (title, channel, start_ts, status)")
+        start = datetime.now(timezone.utc) + timedelta(hours=2)
+        for cid, name in channels:
+            conn.execute("INSERT INTO guide VALUES (?,?,?,?,?)", (title, cid, name,
+                         start.strftime("%Y%m%d%H%M%S"), (start + timedelta(hours=2)).strftime("%Y%m%d%H%M%S")))
+        conn.commit(); conn.close()
+        with mock.patch.object(server, "load_config", return_value={"guide_db_path": db}), \
+             mock.patch.object(server, "_channel_recording_reliability", return_value={}), \
+             mock.patch.object(server, "_title_is_series", return_value=is_series), \
+             mock.patch.object(server, "_resolve_recording_source", return_value=("u", None, {"provider": "primestreams"})), \
+             mock.patch.object(server, "_recent_same_source_failure", return_value=False), \
+             mock.patch.object(server, "_saved_stream_quality", return_value={}):
+            return server._best_incomplete_rerecord(title, 0)
+
+    def test_film_is_not_offered_on_an_ad_channel(self):
+        candidate, detail = self._search("Galaxy Quest", [("1", "CA: BBC AMERICA")], False)
+        self.assertIsNone(candidate)
+        self.assertIn("commercial-free", detail["error"])
+
+    def test_film_takes_the_commercial_free_channel(self):
+        candidate, _ = self._search("Galaxy Quest", [("1", "CA: BBC AMERICA"), ("2", "US: HBO EAST")], False)
+        self.assertEqual(candidate["channel"], "US: HBO EAST")
+
+    def test_an_episode_may_use_an_ad_channel(self):
+        candidate, _ = self._search("Columbo", [("1", "CA: BBC AMERICA")], True)
+        self.assertEqual(candidate["channel"], "CA: BBC AMERICA")
