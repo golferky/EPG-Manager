@@ -460,7 +460,37 @@ def identify_and_file(cfg, files, info, log=print):
         else:
             _move(path, holding_folder(cfg, show) / Path(path).name)
             held += 1
+    if files and show and cfg.get('auto_identify', True):
+        auto_filed, auto_notes = name_held_episodes(cfg, show, plex_ready, log)
+        filed += auto_filed
+        held = max(0, held - auto_filed)
+        notes.extend(auto_notes)
     return filed, held, notes
+
+
+def name_held_episodes(cfg, show, plex_ready, log=print):
+    """Ask Claude which episode every held video of the show is and file the sure ones (``mac/identify_all.py``).
+
+    Runs after each capture, so nothing is left to do by hand.  It also takes in videos held from earlier captures that
+    were not answered yet (a usage limit, no connection).  Never raises: when Claude cannot be reached the videos simply
+    stay held and the next capture tries again.  ``auto_identify: false`` in recording_agent.json switches it off.
+    Returns (episodes filed, notes).
+    """
+    if not plex_ready:
+        return 0, ['automatic naming skipped: Plex is not mounted']
+    _tools_on_path()
+    try:
+        import identify_all
+        result = identify_all.run(show, str(holding_folder(cfg, show)), cfg, cfg['server_url'], apply_it=True,
+                                  say=lambda text: log('[filler] ' + text) if text.startswith(('filed', 'ALREADY', 'SKIPPED', '   ')) else None)
+    except Exception as exc:
+        return 0, [f'automatic naming failed: {exc}']
+    log('[filler] automatic naming: asked %d, filed %d, already in Plex %d, %d left to check'
+        % (result['asked'], result['filed'], result['already'], result['review']))
+    notes = []
+    if result['error']:
+        notes.append('automatic naming stopped: ' + result['error'])
+    return result['filed'], notes
 
 
 def prune_old_captures(cfg, keep_days, now=time.time):
