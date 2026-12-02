@@ -2144,7 +2144,7 @@ class GuideYearRecordingTests(unittest.TestCase):
             server._rec_cancel_events.clear()
         server._init_recordings_table()
         conn = sqlite3.connect(server._guide_db_path())
-        conn.execute("DELETE FROM guide WHERE channel_id IN (?, ?)", (self.CHANNEL, "yr-sd-1"))
+        conn.execute("DELETE FROM guide WHERE channel_id LIKE 'yr-%' OR title='Year Film'")
         conn.execute("DELETE FROM recordings")
         conn.commit()
         conn.close()
