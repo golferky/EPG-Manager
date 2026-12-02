@@ -145,7 +145,7 @@ def run(show, folder, cfg, server, apply_it=False, model='', via='auto', limit=0
     the report lines.  Nothing is deleted or overwritten.
     """
     from recording_agent import resolve_show_dir
-    result = {'code': 0, 'asked': 0, 'filed': 0, 'already': 0, 'review': 0, 'error': ''}
+    result = {'code': 0, 'asked': 0, 'filed': 0, 'already': 0, 'review': 0, 'error': '', 'outcomes': {}}
     if not os.path.isdir(folder):
         say('No such folder: %s' % folder)
         result['code'] = 1
@@ -202,6 +202,9 @@ def run(show, folder, cfg, server, apply_it=False, model='', via='auto', limit=0
     sure = {c: pick_filed(ns, sizes) for c, ns in by_code.items()}
     review = [n for n in files if n not in decided or decided[n]['status'] != 'sure']
     result['review'] = len(review)
+    for name in review:                      # what we know about a video that stays held
+        d = decided.get(name)
+        result['outcomes'][name] = {'state': 'held', 'code': d['code'] if d else '', 'title': ''}
     say('\n=== SURE: %d episode(s) from %d video(s) ===' % (len(sure), sum(len(v) for v in by_code.values())))
     for code in sorted(sure):
         say('  %s  %s%s' % (code, sure[code], '  (+%d repeat)' % (len(by_code[code]) - 1) if len(by_code[code]) > 1 else ''))
@@ -236,14 +239,17 @@ def run(show, folder, cfg, server, apply_it=False, model='', via='auto', limit=0
             for extra in by_code[code]:
                 shutil.move(os.path.join(folder, extra), os.path.join(aside, extra))
                 result['already'] += 1
+                result['outcomes'][extra] = {'state': 'already', 'code': code, 'title': ep.get('name') or ''}
                 say('   moved to Already in Plex (not deleted): %s' % extra)
             continue
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         shutil.move(os.path.join(folder, name), dest)
         result['filed'] += 1
+        result['outcomes'][name] = {'state': 'filed', 'code': code, 'title': ep.get('name') or ''}
         say('filed -> %s' % dest)
         for extra in by_code[code]:
             if extra != name:
+                result['outcomes'][extra] = {'state': 'repeat', 'code': code, 'title': ep.get('name') or ''}
                 rep = os.path.join(folder, 'Repeats')
                 os.makedirs(rep, exist_ok=True)
                 shutil.move(os.path.join(folder, extra), os.path.join(rep, extra))

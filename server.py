@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261202a"
+VERSION = "v20261202b"
 
 app = Flask(__name__)
 
@@ -2247,6 +2247,11 @@ def _init_recordings_table():
             id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id TEXT, channel TEXT, stream_id TEXT, show TEXT,
             start_ts REAL, until_ts REAL, status TEXT, seconds INTEGER, drops INTEGER, episodes INTEGER,
             filed INTEGER, held INTEGER, file TEXT, note TEXT, finished_ts REAL)''')
+        try:
+            conn.execute('ALTER TABLE filler_captures ADD COLUMN episode_list TEXT')
+        except sqlite3.OperationalError as e:
+            if 'duplicate column name' not in str(e).lower():
+                raise
         conn.commit()
         conn.close()
     except Exception as e:
@@ -4162,6 +4167,19 @@ def api_agent_filler_status(capture_id):
     return jsonify({'ok': True, 'stop': bool(stop), 'until_ts': until})
 
 
+def _clean_episode_list(value):
+    """The recorder's per-video list for a capture, kept small and plain: [{when, code, title, state}]."""
+    cleaned = []
+    for item in (value if isinstance(value, list) else [])[:20]:
+        if not isinstance(item, dict):
+            continue
+        state = str(item.get('state') or 'held')
+        cleaned.append({'when': str(item.get('when') or '')[:12], 'code': str(item.get('code') or '')[:8],
+                        'title': str(item.get('title') or '')[:60],
+                        'state': state if state in ('filed', 'already', 'repeat', 'held') else 'held'})
+    return cleaned
+
+
 @app.route('/epg-web/api/agent/filler/<int:capture_id>/finish', methods=['POST'])
 def api_agent_filler_finish(capture_id):
     """The recorder reports how a capture ended."""
@@ -4169,11 +4187,16 @@ def api_agent_filler_finish(capture_id):
         return _agent_auth_failure()
     body = request.json or {}
     conn = sqlite3.connect(_guide_db_path(), timeout=10)
-    conn.execute("UPDATE filler_captures SET status=?, seconds=?, drops=?, episodes=?, filed=?, held=?, file=?, "
-                 "note=?, finished_ts=? WHERE id=?",
-                 (str(body.get('status') or 'done')[:20], int(body.get('seconds') or 0), int(body.get('drops') or 0),
-                  int(body.get('episodes') or 0), int(body.get('filed') or 0), int(body.get('held') or 0),
-                  str(body.get('file') or '')[:300], str(body.get('note') or '')[:300], time.time(), capture_id))
+    values = (str(body.get('status') or 'done')[:20], int(body.get('seconds') or 0), int(body.get('drops') or 0),
+              int(body.get('episodes') or 0), int(body.get('filed') or 0), int(body.get('held') or 0),
+              str(body.get('file') or '')[:300], str(body.get('note') or '')[:300], time.time())
+    try:
+        conn.execute("UPDATE filler_captures SET status=?, seconds=?, drops=?, episodes=?, filed=?, held=?, file=?, "
+                     "note=?, finished_ts=?, episode_list=? WHERE id=?",
+                     values + (json.dumps(_clean_episode_list(body.get('episode_list'))), capture_id))
+    except sqlite3.OperationalError:                 # a database without the episode_list column: the capture must still end
+        conn.execute("UPDATE filler_captures SET status=?, seconds=?, drops=?, episodes=?, filed=?, held=?, file=?, "
+                     "note=?, finished_ts=? WHERE id=?", values + (capture_id,))
     conn.commit()
     conn.close()
     with _filler_lock:
@@ -4281,10 +4304,20 @@ def api_filler_settings():
     try:
         conn = sqlite3.connect(_guide_db_path(), timeout=5)
         conn.row_factory = sqlite3.Row
-        history = [dict(r) for r in conn.execute(
-            'SELECT id, channel, show, start_ts, status, seconds, drops, episodes, filed, held, note '
-            'FROM filler_captures ORDER BY id DESC LIMIT 15')]
+        try:
+            history = [dict(r) for r in conn.execute(
+                'SELECT id, channel, show, start_ts, status, seconds, drops, episodes, filed, held, note, episode_list '
+                'FROM filler_captures ORDER BY id DESC LIMIT 15')]
+        except sqlite3.OperationalError:
+            history = [dict(r) for r in conn.execute(
+                'SELECT id, channel, show, start_ts, status, seconds, drops, episodes, filed, held, note '
+                'FROM filler_captures ORDER BY id DESC LIMIT 15')]
         conn.close()
+        for entry in history:
+            try:
+                entry['episode_list'] = json.loads(entry.get('episode_list') or '[]')
+            except (TypeError, ValueError):
+                entry['episode_list'] = []
     except sqlite3.Error:
         history = []
     with _filler_lock:
@@ -11686,8 +11719,51 @@ def api_recording_plan():
             overlapping = [o for o in items if o['status'] in live and o['provider'] == item['provider']
                            and o['start_ts'] < item['stop_ts'] and o['stop_ts'] > item['start_ts']]
             item['conflict'] = len(overlapping) > capacity.get(item['provider'], 1)
+    items.extend(_plan_capture_items(day_start, day_end, show_all))      # 24/7 captures use the PrimeStreams connection too
     return jsonify({'ok': True, 'date': day.isoformat(), 'day_start': day_start, 'day_end': day_end,
                     'capacity': capacity, 'items': items})
+
+
+def _plan_capture_items(day_start, day_end, show_all=False, now=None):
+    """Automatic 24/7 captures on this day as planner blocks (they hold the PrimeStreams connection while they run).
+
+    A capture that got nothing (failed) is shown only with "show finished and failed too".  They never count as a clash:
+    a capture always lets go when a booking needs the connection.
+    """
+    now = time.time() if now is None else now
+    out = []
+    try:
+        conn = sqlite3.connect(_guide_db_path(), timeout=5)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute('SELECT id, channel, show, start_ts, until_ts, status, seconds, finished_ts, episodes, filed, held '
+                            'FROM filler_captures WHERE start_ts<? ORDER BY id DESC LIMIT 200', (day_end,)).fetchall()
+        conn.close()
+    except sqlite3.Error:
+        return out
+    for row in rows:
+        r = dict(row)
+        start = float(r['start_ts'] or 0)
+        planned_end = float(r['until_ts'] or start)
+        if r['status'] == 'running':
+            stop = max(min(planned_end, now), start + 60)
+        elif r['seconds']:
+            stop = start + float(r['seconds'])
+        elif r['finished_ts']:
+            stop = min(float(r['finished_ts']), planned_end)
+        else:
+            stop = planned_end
+        if stop <= day_start or start >= day_end or stop <= start:
+            continue
+        if r['status'] == 'failed' and not show_all:
+            continue
+        what = {'running': 'capturing now', 'done': 'done', 'too_short': 'too short to use',
+                'interrupted': 'cut off (the recorder restarted)', 'failed': 'nothing was captured'}.get(r['status'], r['status'] or '')
+        if r['episodes']:
+            what += ': %d episode(s), %d in Plex, %d held' % (r['episodes'], r['filed'] or 0, r['held'] or 0)
+        out.append({'id': 'cap-%d' % r['id'], 'title': '24/7 ' + (r['show'] or 'capture'), 'channel': r['channel'] or '',
+                    'start_ts': start, 'stop_ts': stop, 'status': 'capture', 'provider': 'primestreams', 'film': False,
+                    'reason': what, 'conflict': False, 'capture': True})
+    return out
 
 
 def _plan_booking(rec_id):
@@ -14085,6 +14161,7 @@ function plannerMove(days) {
   loadPlanner();
 }
 function plannerColor(it) {
+  if (it.capture) return '#0f766e';
   if (it.status === 'failed' || it.status === 'error') return '#7f1d1d';
   if (it.status === 'missed') return '#52525b';
   if (it.status === 'done' || it.status === 'done_ts') return '#374151';
@@ -14117,6 +14194,14 @@ async function plannerSelect(id) {
   const it = plannerItems.find(x => x.id === id);
   plannerCurrent = it || null;
   if (!it) { box.style.display = 'none'; return; }
+  if (it.capture) {
+    box.innerHTML = '<div style="font-size:15px;font-weight:700;">' + esc(it.title) + '</div>'
+      + '<div style="color:#94a3b8;margin:3px 0 8px;">' + esc(it.channel) + ' · ' + esc(plannerWhen(it)) + ' · on PrimeStreams · automatic 24/7 capture</div>'
+      + '<div style="color:#5eead4;margin-bottom:8px;">' + esc(it.reason) + '. A capture lets go of the connection as soon as a recording needs it.</div>'
+      + '<button class="btn btn-ghost btn-sm" onclick="plannerClose()">Close</button>';
+    box.style.display = '';
+    return;
+  }
   const queued = it.status === 'queued' || it.status === 'scheduled';
   const failed = it.status === 'failed' || it.status === 'error' || it.status === 'missed';
   const here = it.provider === 'eaglecast' ? 'Eaglecast' : 'PrimeStreams';
@@ -14272,7 +14357,8 @@ async function loadPlanner() {
       const el = e.target.closest('[data-id]');
       if (el) plannerSelect(el.getAttribute('data-id'));
     };
-    document.getElementById('planner-note').textContent = d.items.length + ' planned recording' + (d.items.length === 1 ? '' : 's') + (conflicts ? ' · ' + conflicts + ' clash' + (conflicts === 1 ? '' : 'es') : '');
+    const booked = d.items.filter(i => !i.capture).length, caps = d.items.length - booked;
+    document.getElementById('planner-note').textContent = booked + ' planned recording' + (booked === 1 ? '' : 's') + (caps ? ' · ' + caps + ' automatic 24/7 capture' + (caps === 1 ? '' : 's') + ' (teal)' : '') + (conflicts ? ' · ' + conflicts + ' clash' + (conflicts === 1 ? '' : 'es') : '');
   } catch (e) { box.innerHTML = '<div class="empty">Could not load the planner.</div>'; }
 }
 
@@ -17052,8 +17138,17 @@ function fillerRender(d) {
       + hist.map(h => '<div style="font-size:11px;color:#94a3b8;">' + esc(fillerWhen(h.start_ts)) + ' · ' + esc(h.channel || '') + ' · ' + esc(h.status || '')
         + (h.seconds ? ' · ' + Math.round(h.seconds / 60) + ' min' : '') + (h.drops ? ' · ' + h.drops + ' drop(s)' : '')
         + (h.episodes ? ' · ' + h.episodes + ' episode(s): ' + (h.filed || 0) + ' in Plex, ' + (h.held || 0) + ' held' : '')
-        + (h.note ? ' · ' + esc(h.note) : '') + '</div>').join('')
+        + (h.note ? ' · ' + esc(h.note) : '') + '</div>' + fillerEpisodes(h.episode_list)).join('')
     : '';
+}
+function fillerEpisodes(list) {
+  if (!list || !list.length) return '';
+  const label = {filed: 'in Plex', already: 'already in Plex', repeat: 'repeat', held: 'held'};
+  return '<div style="font-size:11px;color:#64748b;margin:0 0 4px 14px;">' + list.map(e => {
+    const what = e.code ? e.code + (e.title ? ' ' + e.title : '') : 'not identified yet';
+    const good = e.state === 'filed' || e.state === 'already' || e.state === 'repeat';
+    return '<span style="color:' + (good ? '#86efac' : '#fbbf24') + ';">' + esc(e.when) + ' ' + esc(what) + ' (' + label[e.state] + ')</span>';
+  }).join(' · ') + '</div>';
 }
 setInterval(function () {
   const pane = document.getElementById('pane-247');

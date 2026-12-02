@@ -441,6 +441,8 @@ def identify_and_file(cfg, files, info, log=print):
     except Exception as exc:
         notes.append(f'could not identify: {exc}')
     by_name = {r['name']: r for r in rows}
+    final_names = {}                         # the name each of this capture's videos ended up with in the holding folder
+    direct = {}                              # videos filed right here (auto_file_matches), by their own name
     for path in files:
         row = by_name.get(Path(path).name)
         episode = row['episode'] if row and row['status'] == 'ok' else None
@@ -451,21 +453,44 @@ def identify_and_file(cfg, files, info, log=print):
             dest = Path(show_dir) / ('Season %02d' % int(episode['season'])) / ne.target_name(show, episode)
             if dest.exists():
                 _move(path, holding_folder(cfg, show) / 'Already in Plex' / Path(path).name)
+                direct[Path(path).name] = {'state': 'already', 'code': 'S%02dE%02d' % (int(episode['season']), int(episode['number'])),
+                                           'title': episode.get('name') or ''}
                 held += 1
                 log('[filler] %s is already in Plex; kept in the holding folder' % ne.target_name(show, episode))
             else:
                 _move(path, dest)
+                direct[Path(path).name] = {'state': 'filed', 'code': 'S%02dE%02d' % (int(episode['season']), int(episode['number'])),
+                                           'title': episode.get('name') or ''}
                 filed += 1
                 log('[filler] filed %s' % dest)
         else:
-            _move(path, holding_folder(cfg, show) / Path(path).name)
+            final_names[Path(path).name] = _move(path, holding_folder(cfg, show) / Path(path).name).name
             held += 1
+    outcomes = {}
     if files and show and cfg.get('auto_identify', True):
-        auto_filed, auto_notes = name_held_episodes(cfg, show, plex_ready, log)
+        auto_filed, auto_notes, outcomes = name_held_episodes(cfg, show, plex_ready, log)
         filed += auto_filed
         held = max(0, held - auto_filed)
         notes.extend(auto_notes)
+    outcomes = dict(outcomes, **direct)
+    info['episode_list'] = episode_list(files, final_names, outcomes)
     return filed, held, notes
+
+
+def episode_list(files, final_names, outcomes):
+    """One short entry per video this capture cut: what it is and where it is now, for the dashboard's capture list.
+
+    [{'when': '0733', 'code': 'S03E05', 'title': 'The Visit', 'state': 'filed' | 'already' | 'repeat' | 'held'}].
+    """
+    listed = []
+    for path in files:
+        name = Path(path).name
+        outcome = outcomes.get(final_names.get(name, name)) or {}
+        stamp = re.search(r'(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})', name)
+        listed.append({'when': ('%s:%s' % (stamp.group(2), stamp.group(3))) if stamp else name[-12:],
+                       'code': outcome.get('code', ''), 'title': outcome.get('title', ''),
+                       'state': outcome.get('state', 'held')})
+    return listed
 
 
 def name_held_episodes(cfg, show, plex_ready, log=print):
@@ -474,23 +499,23 @@ def name_held_episodes(cfg, show, plex_ready, log=print):
     Runs after each capture, so nothing is left to do by hand.  It also takes in videos held from earlier captures that
     were not answered yet (a usage limit, no connection).  Never raises: when Claude cannot be reached the videos simply
     stay held and the next capture tries again.  ``auto_identify: false`` in recording_agent.json switches it off.
-    Returns (episodes filed, notes).
+    Returns (episodes filed, notes, {video name: outcome}).
     """
     if not plex_ready:
-        return 0, ['automatic naming skipped: Plex is not mounted']
+        return 0, ['automatic naming skipped: Plex is not mounted'], {}
     _tools_on_path()
     try:
         import identify_all
         result = identify_all.run(show, str(holding_folder(cfg, show)), cfg, cfg['server_url'], apply_it=True,
                                   say=lambda text: log('[filler] ' + text) if text.startswith(('filed', 'ALREADY', 'SKIPPED', '   ')) else None)
     except Exception as exc:
-        return 0, [f'automatic naming failed: {exc}']
+        return 0, [f'automatic naming failed: {exc}'], {}
     log('[filler] automatic naming: asked %d, filed %d, already in Plex %d, %d left to check'
         % (result['asked'], result['filed'], result['already'], result['review']))
     notes = []
     if result['error']:
         notes.append('automatic naming stopped: ' + result['error'])
-    return result['filed'], notes
+    return result['filed'], notes, result.get('outcomes') or {}
 
 
 def prune_old_captures(cfg, keep_days, now=time.time):
@@ -596,7 +621,8 @@ def run_capture(cfg, api, info, log=print):
                 filed, held, notes = file_films(cfg, spans, info, load_titles(clean), log=log) if files else (0, 0, [])
             else:
                 filed, held, notes = identify_and_file(cfg, files, info, log=log) if files else (0, 0, [])
-            report.update({'status': 'done', 'filed': filed, 'held': held, 'note': '; '.join(notes)})
+            report.update({'status': 'done', 'filed': filed, 'held': held, 'note': '; '.join(notes),
+                           'episode_list': info.get('episode_list') or []})
         if report['status'] in ('done', 'too_short') and report['file']:
             try:
                 raw = Path(report['file'])

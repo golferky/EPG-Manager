@@ -448,7 +448,7 @@ class NameHeldEpisodesTests(unittest.TestCase):
         result = {"code": 0, "asked": 3, "filed": 2, "already": 1, "review": 1, "error": ""}
         lines = []
         with mock.patch.object(identify_all, "run", return_value=result) as run:
-            filed, notes = filler.name_held_episodes({"server_url": "http://x", "needs_episode_path": "/h"}, "Show", True,
+            filed, notes, _o = filler.name_held_episodes({"server_url": "http://x", "needs_episode_path": "/h"}, "Show", True,
                                                      log=lines.append)
         self.assertEqual((filed, notes), (2, []))
         self.assertTrue(run.call_args.kwargs["apply_it"])
@@ -458,7 +458,7 @@ class NameHeldEpisodesTests(unittest.TestCase):
         import identify_all
         result = {"code": 0, "asked": 0, "filed": 0, "already": 0, "review": 5, "error": "claude stopped with code 1: limit"}
         with mock.patch.object(identify_all, "run", return_value=result):
-            filed, notes = filler.name_held_episodes({"server_url": "http://x"}, "Show", True, log=lambda *a: None)
+            filed, notes, _o = filler.name_held_episodes({"server_url": "http://x"}, "Show", True, log=lambda *a: None)
         self.assertEqual(filed, 0)
         self.assertIn("stopped", notes[0])
 
@@ -466,6 +466,19 @@ class NameHeldEpisodesTests(unittest.TestCase):
         import identify_all
         self.assertEqual(filler.name_held_episodes({}, "Show", False)[0], 0)
         with mock.patch.object(identify_all, "run", side_effect=RuntimeError("boom")):
-            filed, notes = filler.name_held_episodes({"server_url": "http://x"}, "Show", True, log=lambda *a: None)
+            filed, notes, _o = filler.name_held_episodes({"server_url": "http://x"}, "Show", True, log=lambda *a: None)
         self.assertEqual(filed, 0)
         self.assertIn("boom", notes[0])
+
+
+class EpisodeListTests(unittest.TestCase):
+    def test_each_video_of_the_capture_gets_its_state(self):
+        files = [Path("/x/Show - 2026-12-02_0733.mp4"), Path("/x/Show - 2026-12-02_0755.mp4"), Path("/x/Show - 2026-12-02_0816.mp4")]
+        final = {files[2].name: "Show - 2026-12-02_0816 (2).mp4"}
+        outcomes = {files[0].name: {"state": "filed", "code": "S03E05", "title": "The Visit"},
+                    "Show - 2026-12-02_0816 (2).mp4": {"state": "held", "code": "S04E01", "title": ""}}
+        listed = filler.episode_list(files, final, outcomes)
+        self.assertEqual([e["when"] for e in listed], ["07:33", "07:55", "08:16"])
+        self.assertEqual((listed[0]["state"], listed[0]["code"], listed[0]["title"]), ("filed", "S03E05", "The Visit"))
+        self.assertEqual((listed[1]["state"], listed[1]["code"]), ("held", ""))      # nothing known about it
+        self.assertEqual(listed[2]["code"], "S04E01")                                # found by its renamed holding file
