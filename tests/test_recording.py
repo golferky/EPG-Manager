@@ -2228,6 +2228,21 @@ class GuideYearRecordingTests(unittest.TestCase):
         self.assertEqual(self._record(year="2004").status_code, 200)
         self.assertEqual(self._saved_year(), "2004")
 
+    def test_no_guide_year_but_the_running_time_fits_another_film_is_refused(self):
+        # Wanted "Death Wish (1974)": the airing has no year, its length fits the 2018 film
+        with mock.patch.object(server, "_film_year_by_title", return_value="2018"):
+            resp = self._record(year="1974")
+        self.assertEqual(resp.status_code, 409)
+        self.assertTrue(resp.get_json()["year_mismatch"])
+        self.assertIn("2018", resp.get_json()["error"])
+        self.assertIsNone(self._saved_year())
+
+    def test_no_guide_year_and_a_lookup_that_agrees_or_is_unsure_still_records(self):
+        with mock.patch.object(server, "_film_year_by_title", return_value="2004"):
+            self.assertEqual(self._record(year="2004").status_code, 200)
+        with mock.patch.object(server, "_film_year_by_title", return_value=""):
+            self.assertEqual(self._record(year="2005", start_ts=self.start + 99).status_code, 200)
+
 
 class GuideYearLoadTests(unittest.TestCase):
     def _programmes(self, rows):
@@ -2888,10 +2903,15 @@ class RecordUsesTitleLookupTests(unittest.TestCase):
         _resp, year, _looked = self._record(lookup="")
         self.assertEqual(year, "")
 
-    def test_a_year_from_the_caller_is_not_looked_up_or_overridden(self):
-        _resp, year, looked = self._record(year="2004")
+    def test_a_year_from_the_caller_is_checked_but_never_overridden(self):
+        # the lookup only CHECKS a caller's year (it agrees here); the caller's year is what is saved
+        _resp, year, looked = self._record(year="2004", lookup="2004")
         self.assertEqual(year, "2004")
-        looked.assert_not_called()
+        looked.assert_called_once()
+
+    def test_an_unsure_lookup_leaves_the_callers_year_alone(self):
+        _resp, year, _looked = self._record(year="2005", lookup="")
+        self.assertEqual(year, "2005")
 
     def test_a_year_from_the_guide_is_not_looked_up(self):
         key = time.strftime("%Y%m%d%H%M%S", time.gmtime(self.start))
