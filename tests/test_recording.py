@@ -2144,7 +2144,7 @@ class GuideYearRecordingTests(unittest.TestCase):
             server._rec_cancel_events.clear()
         server._init_recordings_table()
         conn = sqlite3.connect(server._guide_db_path())
-        conn.execute("DELETE FROM guide WHERE channel_id IN (?, ?)", (self.CHANNEL, "yr-sd-1"))
+        conn.execute("DELETE FROM guide WHERE channel_id LIKE 'yr-%' OR title='Year Film'")
         conn.execute("DELETE FROM recordings")
         conn.commit()
         conn.close()
@@ -2242,6 +2242,48 @@ class GuideYearRecordingTests(unittest.TestCase):
             self.assertEqual(self._record(year="2004").status_code, 200)
         with mock.patch.object(server, "_film_year_by_title", return_value=""):
             self.assertEqual(self._record(year="2005", start_ts=self.start + 99).status_code, 200)
+
+
+class WrongYearBookingCheckTests(GuideYearRecordingTests):
+    """A booking made before the guide knew the year is dropped when the guide later contradicts it."""
+
+    def _book_then_guide_says(self, booked, later, origin="wanted"):
+        self.assertEqual(self._record(year=booked, origin=origin).status_code, 200)
+        self._guide("Year Film", later)
+
+    def _status(self):
+        conn = sqlite3.connect(server._guide_db_path())
+        row = conn.execute("SELECT status, failure_reason FROM recordings ORDER BY created_at DESC LIMIT 1").fetchone()
+        conn.close()
+        return row
+
+    def test_a_booking_the_guide_now_contradicts_is_dropped_with_the_reason(self):
+        self._book_then_guide_says("1974", "2018")
+        listed = server._drop_wrong_year_bookings(False)
+        self.assertEqual((listed[0]["booked_year"], listed[0]["guide_year"]), ("1974", "2018"))
+        self.assertEqual(self._status()[0], "queued")            # only listed
+        dropped = server._drop_wrong_year_bookings(True)
+        self.assertEqual(len(dropped), 1)
+        status, reason = self._status()
+        self.assertEqual(status, "failed")
+        self.assertIn("2018", reason)
+        self.assertIn("1974", reason)
+
+    def test_a_year_one_apart_or_no_guide_year_or_a_manual_booking_is_left_alone(self):
+        self._book_then_guide_says("2017", "2016")
+        self.assertEqual(server._drop_wrong_year_bookings(True), [])
+        conn = sqlite3.connect(server._guide_db_path()); conn.execute("DELETE FROM guide"); conn.commit(); conn.close()
+        self.assertEqual(server._drop_wrong_year_bookings(True), [])
+        conn = sqlite3.connect(server._guide_db_path()); conn.execute("DELETE FROM recordings"); conn.commit(); conn.close()
+        with server._rec_lock:
+            server._recs.clear()
+        self._book_then_guide_says("1974", "2018", origin="manual")
+        self.assertEqual(server._drop_wrong_year_bookings(True), [])
+        self.assertEqual(self._status()[0], "queued")
+
+    def test_a_booking_starting_within_ten_minutes_is_left_to_the_recorder(self):
+        self._book_then_guide_says("1974", "2018")
+        self.assertEqual(server._drop_wrong_year_bookings(True, now=self.start - 300), [])
 
 
 class GuideYearLoadTests(unittest.TestCase):
