@@ -7627,3 +7627,70 @@ class RecorderPausedForMissingDriveTests(unittest.TestCase):
         self.assertEqual((ok["paused"], ok["severity"]), ("", ""))
         page = server.app.test_client().get("/epg-web").get_data(as_text=True)
         self.assertIn("The recorder is paused:", page)
+
+
+class MacMiniDisksOnTheStorageTabTests(unittest.TestCase):
+    """The Storage tab shows the Mac mini's disks as the recorder reports them."""
+
+    def test_reports_are_cleaned_and_bad_ones_dropped(self):
+        good = {"label": "Mac mini – internal disk", "total": 228 * 10**9, "free": 31 * 10**9}
+        out = server._clean_recorder_disks([good, {"label": "x", "total": 10, "free": 20}, {"label": "", "total": 10, "free": 1},
+                                            {"label": "y"}, "junk"])
+        self.assertEqual(out, [good])
+        self.assertIsNone(server._clean_recorder_disks(None))
+        self.assertIsNone(server._clean_recorder_disks("nope"))
+
+    def test_a_check_in_stores_them_and_a_check_in_without_them_keeps_the_last(self):
+        disk = {"label": "d", "total": 100, "free": 40}
+        with mock.patch.dict(server._agent_seen, {"disks": [], "disks_at": 0.0}):
+            server._note_agent_seen({"agent_id": "a", "disks": [disk]})
+            self.assertEqual(server._agent_seen["disks"], [disk])
+            server._note_agent_seen({"agent_id": "a"})
+            self.assertEqual(server._agent_seen["disks"], [disk])
+
+    def test_the_disk_endpoint_lists_them_with_used_and_percent_and_renames_the_nas_line(self):
+        temp = tempfile.mkdtemp()
+        try:
+            disk = {"label": "Mac mini – internal disk", "total": 228 * 10**9, "free": 31 * 10**9}
+            with mock.patch.object(server, "load_config", lambda: {"rec_path": temp}), \
+                 mock.patch.dict(server._agent_seen, {"disks": [disk], "disks_at": time.time()}):
+                data = server.app.test_client().get("/epg-web/api/disk").get_json()
+        finally:
+            import shutil
+            shutil.rmtree(temp, ignore_errors=True)
+        by_label = {d["label"]: d for d in data["disks"]}
+        mac = by_label["Mac mini – internal disk"]
+        self.assertEqual((mac["used"], mac["pct"]), (197 * 10**9, 86.4))
+        self.assertTrue(any("NAS – recordings folder" in label for label in by_label))
+        self.assertFalse(any(label.startswith("Mac (recordings)") for label in by_label))
+
+    def test_no_recent_report_says_so_instead_of_staying_silent(self):
+        with mock.patch.object(server, "load_config", lambda: {}), \
+             mock.patch.dict(server._agent_seen, {"disks": [], "disks_at": 0.0}):
+            data = server.app.test_client().get("/epg-web/api/disk").get_json()
+        entry = [d for d in data["disks"] if d["label"] == "Mac mini disks"][0]
+        self.assertIn("has not reported", entry["error"])
+
+    def test_the_page_names_the_new_rows(self):
+        page = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertIn("Mac mini disks", page)
+        self.assertNotIn("'Mac (recordings)'", page)
+        self.assertIn("'not reporting'", page)
+
+    def test_every_nas_volume_is_listed_even_when_nothing_is_configured_on_it(self):
+        import types
+        temp = tempfile.mkdtemp()
+        extra = os.path.join(temp, "CACHEDEV2_DATA")
+        os.makedirs(extra)
+        try:
+            usage = types.SimpleNamespace(total=4 * 10**12, free=1 * 10**12, used=3 * 10**12)
+            with mock.patch.object(server, "load_config", lambda: {}), \
+                 mock.patch.object(server.glob, "glob", return_value=[extra]), \
+                 mock.patch.object(server.shutil, "disk_usage", return_value=usage), \
+                 mock.patch.dict(server._agent_seen, {"disks": [], "disks_at": 0.0}):
+                data = server.app.test_client().get("/epg-web/api/disk").get_json()
+        finally:
+            import shutil
+            shutil.rmtree(temp, ignore_errors=True)
+        entry = [d for d in data["disks"] if d["label"] == "NAS volume CACHEDEV2"][0]
+        self.assertEqual((entry["total"], entry["free"], entry["pct"]), (4 * 10**12, 10**12, 75.0))

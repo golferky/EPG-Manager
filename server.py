@@ -3,7 +3,7 @@
 import functools
 import html as _html
 import unicodedata
-import faulthandler, hashlib, hmac, json, os, re, secrets, shutil, signal, sqlite3, subprocess, threading, time, uuid
+import faulthandler, glob, hashlib, hmac, json, os, re, secrets, shutil, signal, sqlite3, subprocess, threading, time, uuid
 from bisect import bisect_left
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261201b"
+VERSION = "v20261201c"
 
 app = Flask(__name__)
 
@@ -3225,7 +3225,7 @@ def api_disk():
     cfg = load_config()
     # Built-in paths from config
     checks = [
-        *([('Mac (recordings)', cfg['rec_path'])] if 'rec_path' in cfg else []),
+        *([('NAS \u2013 recordings folder', cfg['rec_path'])] if 'rec_path' in cfg else []),
         ('NAS – Plex',       cfg.get('plex_path', '/Volumes/Plex/Movies')),
         ('NAS – EPG',        cfg.get('guide_path','/Volumes/EPG/guide/guide.xml')),
     ]
@@ -3280,6 +3280,32 @@ def api_disk():
             })
         except Exception as e:
             results.append({'label': label, 'error': str(e)})
+    # Every other volume of the NAS itself (QNAP names them /share/CACHEDEV1_DATA, CACHEDEV2_DATA ...): the settings name only
+    # the ones holding the guide, recordings and Plex, so a volume nothing is configured on would never show.
+    known = {r.get('mount') for r in results if r.get('mount')}
+    for volume in sorted(glob.glob('/share/CACHEDEV*_DATA')):
+        if volume in known or not os.path.isdir(volume):
+            continue
+        try:
+            usage = shutil.disk_usage(volume)
+        except OSError:
+            continue
+        if not usage.total:
+            continue
+        used = usage.total - usage.free
+        results.append({'label': 'NAS volume ' + os.path.basename(volume).replace('_DATA', ''), 'mount': volume,
+                        'total': usage.total, 'used': used, 'free': usage.free,
+                        'pct': round(used / usage.total * 100, 1)})
+    # The Mac mini's own disks: the dashboard runs on the QNAP and cannot read them, so the recorder reports them.
+    seen_disks = dict(_agent_seen)
+    fresh = seen_disks.get('disks') and time.time() - float(seen_disks.get('disks_at') or 0) <= RECORDER_STALE_SECONDS * 5
+    if fresh:
+        for disk in seen_disks['disks']:
+            used = disk['total'] - disk['free']
+            results.append({'label': disk['label'], 'mount': 'reported by the recorder', 'total': disk['total'],
+                            'used': used, 'free': disk['free'], 'pct': round(used / disk['total'] * 100, 1)})
+    else:
+        results.append({'label': 'Mac mini disks', 'error': 'the recorder has not reported its disks (is it connected?)'})
     return jsonify({'ok': True, 'disks': results,
                     'warn_yellow': warn_yellow, 'warn_red': warn_red})
 
@@ -11964,13 +11990,32 @@ def api_agent_health():
 # The recorder's last check-in (claim or heartbeat), so the dashboard can show which recorder
 # version is running and whether it is connected.  Kept in memory: empty until the first
 # check-in after the server starts, which is within seconds.
-_agent_seen = {'id': '', 'version': '', 'at': 0.0}
+_agent_seen = {'id': '', 'version': '', 'at': 0.0, 'paused': '', 'disks': [], 'disks_at': 0.0}
+
+
+def _clean_recorder_disks(value):
+    """The disks a recorder reports as ``[{'label', 'total', 'free'}]`` (sizes in bytes), or None when it sent none."""
+    if not isinstance(value, list):
+        return None
+    out = []
+    for item in value[:4]:
+        try:
+            total, free = int(item['total']), int(item['free'])
+            label = str(item['label']).strip()[:80]
+        except (KeyError, TypeError, ValueError):
+            continue
+        if label and total > 0 and 0 <= free <= total:
+            out.append({'label': label, 'total': total, 'free': free})
+    return out
 
 def _note_agent_seen(data):
     _agent_seen.update({'id': str(data.get('agent_id', '')).strip()[:100],
                         'version': str(data.get('agent_version', '')).strip()[:40],
                         'at': time.time(),
                         'paused': str(data.get('paused') or '')[:200]})      # why the recorder takes no job, or ''
+    disks = _clean_recorder_disks(data.get('disks'))
+    if disks is not None:
+        _agent_seen.update({'disks': disks, 'disks_at': time.time()})
 
 RECORDER_STALE_SECONDS = 120          # the recorder checks in about every 10 s; this long without a word is not connected
 RECORDER_GRACE_SECONDS = 120          # after the dashboard itself starts, the recorder gets this long to check in
@@ -16042,7 +16087,7 @@ async function loadStorageBar() {
     _diskWarnYellow = d.warn_yellow || 75;
     _diskWarnRed    = d.warn_red    || 90;
     bar.innerHTML = d.disks.map(disk => {
-      if (disk.error) return `<span style="color:#64748b;">💾 ${esc(disk.label)}: <span style="color:#ef4444;">not mounted</span></span>`;
+      if (disk.error) return `<span style="color:#64748b;">💾 ${esc(disk.label)}: <span style="color:#ef4444;">${disk.error === 'Not mounted' ? 'not mounted' : 'not reporting'}</span></span>`;
       const color = _diskColor(disk.pct);
       const freeGB = (disk.free / 1e9).toFixed(1);
       return `<span title="${esc(disk.mount)}" style="display:flex;align-items:center;gap:6px;">
@@ -16077,9 +16122,10 @@ async function loadStorageTab() {
     const pl = document.getElementById('storage-paths-list');
     if (pl) {
       const builtIn = [
-        {label: 'Mac (recordings)', key: 'rec_path',  val: cfg2.rec_path  || ''},
+        {label: 'NAS – recordings folder', key: 'rec_path',  val: cfg2.rec_path  || ''},
         {label: 'NAS – Plex',       key: 'plex_path', val: cfg2.plex_path || ''},
         {label: 'NAS – EPG',        key: 'guide_path',val: cfg2.guide_path|| ''},
+        {label: 'Mac mini disks',    key: 'recorder',  val: 'reported by the recorder: its recordings drive and its internal disk'},
       ];
       const custom = cfg2.disk_custom_paths || [];
       pl.innerHTML = builtIn.map(b => `
