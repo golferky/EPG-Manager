@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261203d"
+VERSION = "v20261203e"
 
 app = Flask(__name__)
 
@@ -3759,6 +3759,90 @@ def _primestreams_health(max_age=PRIMESTREAMS_HEALTH_SECONDS):
             _ps_health['result'] = _check_primestreams()
             _ps_health['at'] = time.time()
         return dict(_ps_health['result'], checked_at=_ps_health['at'])
+
+
+# ── Live connections in use ───────────────────────────────────────────────────
+PROVIDER_CONNECTIONS_CACHE_SECONDS = 20
+_provider_connections_cache = {'at': 0.0, 'data': None}
+_provider_connections_lock = threading.Lock()
+
+
+def _xtream_connection_counts(base, user, password, timeout=8):
+    """(open now, allowed) from an Xtream panel's account details, or None when it does not say.  Opens no stream."""
+    from urllib import request as urlreq
+    from urllib.parse import urlencode
+    try:
+        url = f"{str(base).rstrip('/')}/player_api.php?{urlencode({'username': user, 'password': password})}"
+        with urlreq.urlopen(urlreq.Request(url, headers={'User-Agent': 'EPG-Manager'}), timeout=timeout) as reply:
+            info = json.loads(reply.read().decode('utf-8')).get('user_info') or {}
+        return int(info['active_cons']), int(info['max_connections'])
+    except Exception:
+        return None
+
+
+def _connection_holders():
+    """What the dashboard itself knows is using each connection: {'primestreams': [text], 'eaglecast': [text]}."""
+    holders = {'primestreams': [], 'eaglecast': []}
+    try:
+        conn = sqlite3.connect(_guide_db_path(), timeout=3)
+        for title, provider in conn.execute(
+                "SELECT title, COALESCE(stream_provider,'primestreams') FROM recordings WHERE status IN ('recording','preflight')"):
+            holders.setdefault(provider, []).append(f'recording "{title}"')
+        conn.close()
+    except sqlite3.Error:
+        pass
+    with _filler_lock:
+        if _filler_state.get('id') is not None:
+            holders['primestreams'].append('a 24/7 capture')
+    try:
+        if _relays_active():
+            holders['primestreams'].append('someone watching (live Play)')
+    except Exception:
+        pass
+    return holders
+
+
+def _provider_connections_now():
+    """Connections open and allowed on each provider's account, as the providers' panels say, with who holds them.
+
+    Never carries an address or login.  A provider that is switched off, not set up or does not answer is reported as
+    such rather than as zero.
+    """
+    cfg = load_config()
+    out = {}
+    if not _primestreams_enabled():
+        out['primestreams'] = {'ok': False, 'why': 'switched off'}
+    else:
+        counts = (_xtream_connection_counts(cfg.get('epg_url', ''), cfg.get('epg_user', ''), cfg.get('epg_pass', ''))
+                  if cfg.get('epg_url') else None)
+        out['primestreams'] = ({'ok': True, 'in_use': counts[0], 'max': counts[1]} if counts
+                               else {'ok': False, 'why': 'the panel did not say'})
+    if not _eaglecast_enabled():
+        out['eaglecast'] = {'ok': False, 'why': 'switched off'}
+    else:
+        eagle = _load_eaglecast_test_config()
+        counts = (_xtream_connection_counts(eagle['server_url'], eagle['username'], eagle['password'])
+                  if all(eagle.get(k) for k in ('server_url', 'username', 'password')) else None)
+        out['eaglecast'] = ({'ok': True, 'in_use': counts[0], 'max': counts[1]} if counts
+                            else {'ok': False, 'why': 'the panel did not say'})
+    holders = _connection_holders()
+    for name, entry in out.items():
+        entry['holders'] = holders.get(name, [])
+    return out
+
+
+@app.route('/epg-web/api/provider-connections')
+def api_provider_connections():
+    """How many streaming connections are open on each provider right now (cached 20 seconds; ``?fresh=1`` asks again)."""
+    fresh = request.args.get('fresh') == '1'
+    with _provider_connections_lock:
+        if fresh or _provider_connections_cache['data'] is None or \
+                time.time() - _provider_connections_cache['at'] > PROVIDER_CONNECTIONS_CACHE_SECONDS:
+            _provider_connections_cache['data'] = _provider_connections_now()
+            _provider_connections_cache['at'] = time.time()
+        data = dict(_provider_connections_cache['data'])
+        checked = _provider_connections_cache['at']
+    return jsonify({'ok': True, 'providers': data, 'checked_at': checked})
 
 
 @app.route('/epg-web/api/primestreams', methods=['GET', 'POST'])
@@ -12904,6 +12988,7 @@ tr:hover td{background:#141414;}
   <div class="spacer"></div>
   <button class="btn btn-ghost btn-sm" id="btn-refresh" onclick="loadGuide()">Refresh</button>
   <button class="btn btn-ghost btn-sm" id="btn-fetch-guide" onclick="fetchGuide()">↻ Refresh Guide</button>
+  <span id="conn-pill" style="font-size:12px;color:#94a3b8;white-space:nowrap;cursor:default;" title="Streaming connections open right now, asked of each provider"></span>
   <button class="btn btn-ghost btn-sm" id="rec-window-btn" onclick="openRecWindow()" title="What is recording and what is coming up">⏺ Recordings</button>
   <button class="btn btn-ghost btn-sm" id="player-pref-btn" onclick="togglePlayerPref()" title="Where Play opens videos on this device">Player: VLC</button>
   <button class="btn btn-ghost btn-sm" id="admin-btn" onclick="onAdminButton()" style="opacity:.55;" title="Admin">Admin</button>
@@ -14701,6 +14786,31 @@ async function loadRecorderBar() {
 document.addEventListener('DOMContentLoaded', loadRecorderBar);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) loadRecorderBar(); });
 setInterval(loadRecorderBar, 30000);
+
+// Live connections in use on each provider, asked of the providers' own panels (no stream is opened).
+async function loadConnectionPill() {
+  const pill = document.getElementById('conn-pill');
+  if (!pill) return;
+  try {
+    const d = await (await fetch('/epg-web/api/provider-connections')).json();
+    const names = {primestreams: 'PrimeStreams', eaglecast: 'Eaglecast'};
+    const short = {primestreams: 'PS', eaglecast: 'EC'};
+    const parts = [], tips = [];
+    Object.keys(names).forEach(k => {
+      const p = (d.providers || {})[k];
+      if (!p) return;
+      if (!p.ok) { parts.push('<span style="color:#64748b;">' + short[k] + ' ' + esc(p.why === 'switched off' ? 'off' : '?') + '</span>'); tips.push(names[k] + ': ' + p.why); return; }
+      const full = p.in_use >= p.max;
+      parts.push('<span style="color:' + (full ? '#fbbf24' : p.in_use ? '#86efac' : '#94a3b8') + ';">' + short[k] + ' ' + p.in_use + '/' + p.max + '</span>');
+      tips.push(names[k] + ': ' + p.in_use + ' of ' + p.max + ' in use' + (p.holders && p.holders.length ? ' (' + p.holders.join(', ') + ')' : (p.in_use ? ' (something outside the dashboard, such as a phone or the Firestick)' : '')));
+    });
+    pill.innerHTML = parts.length ? '🔌 ' + parts.join(' · ') : '';
+    pill.title = tips.join(' | ');
+  } catch (e) { pill.innerHTML = ''; }
+}
+document.addEventListener('DOMContentLoaded', loadConnectionPill);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) loadConnectionPill(); });
+setInterval(loadConnectionPill, 30000);
 
 // PrimeStreams check: a red bar while it is not working, an amber one when it works but is switched off.
 async function loadPrimeStreamsBar() {
