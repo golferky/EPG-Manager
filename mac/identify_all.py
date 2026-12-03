@@ -12,7 +12,7 @@ How it decides (a guess is never filed on one answer alone):
     All alike = repeats, which support each other.  Unlike (under 0.7) = a conflict: none of them is filed.
   * SURE = Claude said "high" and there is no conflict, or "medium" and a repeat of it was said "high".
   * ``--apply`` files each sure episode once in ``<TV>/<Show>/Season NN/``; extra repeats are MOVED to a ``Repeats`` folder
-    beside the holding folder's videos (never deleted); an episode already in Plex is not touched there: its held video(s) are MOVED to an ``Already in Plex`` folder (never deleted).  The rest stay held and
+    beside the holding folder's videos ; an episode already in Plex is not touched there: its held video(s) are MOVED to an ``Already in Plex`` folder.  Those duplicates (and ``Repeats``) are DELETED after ``--keep-days`` days (default 7, 0 keeps them), but only when the Plex copy still exists and is not smaller than the duplicate; each deletion is logged in ``duplicates_deleted.log``.  The rest stay held and
     are listed with Claude's evidence and runner-up so they can be checked by eye (then --accept with identify_episodes.py).
 What leaves the Mac: transcripts and the episode list go to Claude.  Nothing is deleted or overwritten.
 """
@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -138,14 +139,94 @@ def holding_for(cfg, show, holding=''):
     return folder
 
 
-def run(show, folder, cfg, server, apply_it=False, model='', via='auto', limit=0, redo=False, say=print, accept=None):
+DUPLICATES = '.duplicates.json'          # in the holding folder: which Plex copy each moved-aside duplicate is a copy of
+DUPLICATES_LOG = 'duplicates_deleted.log'
+
+
+def read_duplicates(folder):
+    try:
+        with open(os.path.join(folder, DUPLICATES), encoding='utf-8') as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_duplicates(folder, data):
+    with open(os.path.join(folder, DUPLICATES), 'w', encoding='utf-8') as handle:
+        json.dump(data, handle, indent=1)
+
+
+def adopt_duplicates(folder, answers, lookup, show_dir, show, entries, now):
+    """Duplicates moved aside before this record existed: if Claude's answer names an episode whose Plex copy is there,
+    start their clock now (so they are deleted ``keep-days`` from now, not at once)."""
+    for sub in ('Already in Plex', 'Repeats'):
+        place = os.path.join(folder, sub)
+        if not os.path.isdir(place):
+            continue
+        for name in os.listdir(place):
+            key = sub + '/' + name
+            if key in entries or not name.lower().endswith(VIDEO_TYPES) or name.startswith('.'):
+                continue
+            ep = lookup.get(ace.code(answers.get(name) or {}))
+            if not ep:
+                continue
+            plex = os.path.join(show_dir, 'Season %02d' % int(ep['season']), ne.target_name(show, ep))
+            if os.path.isfile(plex):
+                entries[key] = {'plex': plex, 'moved': now}
+
+
+def prune_duplicates(folder, keep_days, now=None, say=print):
+    """Delete the duplicates moved aside at least ``keep_days`` days ago.
+
+    A duplicate is deleted only when its Plex copy still exists and the duplicate is not clearly bigger (a longer or
+    better copy is kept and reported).  Each deletion is logged.  Returns {'deleted': n, 'bytes': n, 'kept_larger': [...]}.
+    """
+    now = time.time() if now is None else now
+    out = {'deleted': 0, 'bytes': 0, 'kept_larger': []}
+    if not keep_days:
+        return out
+    entries = read_duplicates(folder)
+    for key in sorted(entries):
+        entry = entries[key]
+        path = os.path.join(folder, key)
+        if not os.path.isfile(path):
+            del entries[key]                         # already gone (you removed it): forget it
+            continue
+        if now - float(entry.get('moved') or now) < keep_days * 86400:
+            continue
+        plex = str(entry.get('plex') or '')
+        if not os.path.isfile(plex):
+            continue                                 # the Plex copy is not there: never delete the only copy
+        size, plex_size = os.path.getsize(path), os.path.getsize(plex)
+        if size > plex_size * 1.1:
+            out['kept_larger'].append(key)           # this copy is bigger than the one in Plex: look at it before it goes
+            continue
+        os.remove(path)
+        out['deleted'] += 1
+        out['bytes'] += size
+        del entries[key]
+        say('deleted duplicate (%d days old, the Plex copy is there): %s' % (keep_days, key))
+        try:
+            with open(os.path.join(folder, DUPLICATES_LOG), 'a', encoding='utf-8') as log:
+                log.write('%s deleted %s (%d MB); Plex copy: %s\n'
+                          % (time.strftime('%Y-%m-%d %H:%M', time.localtime(now)), key, size // 1000000, plex))
+        except OSError:
+            pass
+    write_duplicates(folder, entries)
+    return out
+
+
+def run(show, folder, cfg, server, apply_it=False, model='', via='auto', limit=0, redo=False, say=print, accept=None,
+        prune_days=0):
     """Ask about every held video not yet answered, decide, and (apply_it) file the sure ones.
 
     Returns {'code': 0 ok / 1 no folder / 2 no way to ask, 'asked', 'filed', 'already', 'review', 'error'}; ``say`` gets
     the report lines.  Nothing is deleted or overwritten.
     """
     from recording_agent import resolve_show_dir
-    result = {'code': 0, 'asked': 0, 'filed': 0, 'already': 0, 'review': 0, 'error': '', 'outcomes': {}}
+    result = {'code': 0, 'asked': 0, 'filed': 0, 'already': 0, 'review': 0, 'error': '', 'outcomes': {},
+              'deleted': 0, 'kept_larger': []}
     if not os.path.isdir(folder):
         say('No such folder: %s' % folder)
         result['code'] = 1
@@ -226,6 +307,7 @@ def run(show, folder, cfg, server, apply_it=False, model='', via='auto', limit=0
     year, tmdb = ne.load_tmdb(server, show)
     show_dir = resolve_show_dir(cfg.get('plex_tv_path', '/Volumes/Plex/TV Shows'), show, year)
     lookup = {'S%02dE%02d' % (int(e['season']), int(e['number'])): e for e in tmdb}
+    dups = {}
     for code, name in sorted(sure.items()):
         ep = lookup.get(code)
         if not ep:
@@ -238,6 +320,7 @@ def run(show, folder, cfg, server, apply_it=False, model='', via='auto', limit=0
             os.makedirs(aside, exist_ok=True)
             for extra in by_code[code]:
                 shutil.move(os.path.join(folder, extra), os.path.join(aside, extra))
+                dups['Already in Plex/' + extra] = {'plex': dest, 'moved': time.time()}
                 result['already'] += 1
                 result['outcomes'][extra] = {'state': 'already', 'code': code, 'title': ep.get('name') or ''}
                 say('   moved to Already in Plex (not deleted): %s' % extra)
@@ -253,8 +336,18 @@ def run(show, folder, cfg, server, apply_it=False, model='', via='auto', limit=0
                 rep = os.path.join(folder, 'Repeats')
                 os.makedirs(rep, exist_ok=True)
                 shutil.move(os.path.join(folder, extra), os.path.join(rep, extra))
+                dups['Repeats/' + extra] = {'plex': dest, 'moved': time.time()}
                 say('   repeat kept in Repeats: %s' % extra)
     say('\nFiled %d episode(s).' % result['filed'])
+    entries = read_duplicates(folder)
+    entries.update(dups)
+    adopt_duplicates(folder, answers, lookup, show_dir, show, entries, time.time())
+    write_duplicates(folder, entries)
+    if prune_days:
+        gone = prune_duplicates(folder, prune_days, say=say)
+        result['deleted'], result['kept_larger'] = gone['deleted'], gone['kept_larger']
+        for key in gone['kept_larger']:
+            say('KEPT (bigger than the Plex copy, look at it): %s' % key)
     return result
 
 
@@ -269,6 +362,7 @@ def main(argv=None):
     parser.add_argument('--limit', type=int, default=0, help='ask about at most N videos not yet answered')
     parser.add_argument('--redo', action='store_true', help='ask again about videos already answered')
     parser.add_argument('--accept', default='', help='videos you checked by eye, filed as that episode: 2026-11-28_1503=S07E02,...')
+    parser.add_argument('--keep-days', type=int, default=7, help='delete duplicates moved aside this many days ago (0 keeps them)')
     parser.add_argument('--apply', action='store_true', help='file the sure ones in Plex')
     args = parser.parse_args(argv)
     try:
@@ -279,7 +373,8 @@ def main(argv=None):
     from recording_agent import load_config
     cfg = load_config(os.path.expanduser(args.config))
     folder = holding_for(cfg, args.show, args.holding)
-    return run(args.show, folder, cfg, args.server, args.apply, args.model, args.via, args.limit, args.redo, accept=accept)['code']
+    return run(args.show, folder, cfg, args.server, args.apply, args.model, args.via, args.limit, args.redo, accept=accept,
+               prune_days=args.keep_days)['code']
 
 
 if __name__ == '__main__':
