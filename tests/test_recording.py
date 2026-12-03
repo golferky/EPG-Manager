@@ -8264,3 +8264,18 @@ class ReportsTabClicksTests(unittest.TestCase):
             repSelectTile('new');
             if (list() === '') throw new Error('picking a tile reopens the list');
         """)
+
+
+class FillerWhenShowsTheDateTests(unittest.TestCase):
+    def test_a_capture_time_carries_the_month_and_day_not_just_the_weekday(self):
+        import re as _re, subprocess
+        html = server.app.test_client().get("/epg-web/").get_data(as_text=True)
+        script = max(_re.findall(r"<script[^>]*>(.*?)</script>", html, flags=_re.S), key=len)
+        a = script.index("function fillerWhen")
+        code = script[a:script.index("function fillerRender", a)]
+        out = subprocess.run(["node", "-e", code + "console.log(fillerWhen(1796272800));"],       # 2026-12-03 04:40 UTC
+                             capture_output=True, text=True, timeout=30, env=dict(os.environ, TZ="UTC", LANG="en_US.UTF-8"))
+        text = out.stdout.strip()
+        self.assertIn("Dec", text, out.stderr)
+        self.assertIn("3", text)
+        self.assertIn("Thu", text)

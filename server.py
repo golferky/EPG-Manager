@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261204b"
+VERSION = "v20261204c"
 
 app = Flask(__name__)
 
@@ -17718,7 +17718,8 @@ async function fillerPost(body) {
   return r.json();
 }
 function fillerWhen(ts) {
-  return new Date(ts * 1000).toLocaleString([], {weekday: 'short', hour: 'numeric', minute: '2-digit'});
+  // weekday, month, day and time ("Thu, Dec 3, 12:40 AM"): the weekday alone said nothing about which week a capture was in
+  return new Date(ts * 1000).toLocaleString([], {weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'});
 }
 function fillerRender(d) {
   fillerChosen = {};
