@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261204e"
+VERSION = "v20261204f"
 
 app = Flask(__name__)
 
@@ -3924,6 +3924,15 @@ def _move_primestreams_bookings(apply_it):
 
 
 SLOT_PROVIDERS = ('eaglecast', 'primestreams')
+
+
+def _prefer_eaglecast():
+    """True (the default) when queued episodes, like films, are placed on Eaglecast first and PrimeStreams is the
+    fallback; setting ``prefer_eaglecast`` false keeps an episode where it is unless a film needs its connection."""
+    try:
+        return load_config().get('prefer_eaglecast', True) is not False
+    except Exception:
+        return True
 SLOT_RUNNING = ('agent_claimed', 'preflight', 'waiting', 'recording')
 
 
@@ -4001,7 +4010,8 @@ def _rebalance_slots(apply_it):
         chosen = None
         current = row['stream_provider'] or 'primestreams'
         # A film tries Eaglecast first; an episode stays where it is unless that connection is needed.
-        order = SLOT_PROVIDERS if _is_film_booking(row) else (current,) + tuple(p for p in SLOT_PROVIDERS if p != current)
+        order = (SLOT_PROVIDERS if (_is_film_booking(row) or _prefer_eaglecast())
+                 else (current,) + tuple(p for p in SLOT_PROVIDERS if p != current))
         for provider in order:
             if provider not in placed or not available[provider] or busy(provider, row):
                 continue

@@ -31,7 +31,7 @@ DEFAULT_RECORDING_TAIL_SECONDS = 45
 # Shown in the recorder's log when it connects.  Bump it with every change to the recorder,
 # the same way as the dashboard's VERSION: "v" + the date + a letter (a, b, c ...), the
 # letter starting again at "a" on a new day.
-AGENT_VERSION = "v20261203a"
+AGENT_VERSION = "v20261204a"
 TERMINAL_STATES = {
     'done', 'done_ts', 'cancelled', 'failed', 'error',
     'skipped_existing_better', 'skipped_too_short',
@@ -1361,6 +1361,11 @@ def record_with_resume(api, job, cfg, url, ts_path, log_path, end_time, adopt=No
 
 PROBE_ATTEMPTS = 3
 PROBE_PAUSE_SECONDS = 20
+# A provider 5XX often clears within minutes: keep trying (longer pauses after the first few) until this long has
+# passed, but never past the point where the booking is nearly over.
+PROBE_PATIENCE_SECONDS = 600
+PROBE_LONG_PAUSE_SECONDS = 45
+PROBE_MIN_REMAINING_SECONDS = 300
 CONNECTION_CHECK_PAUSE_SECONDS = 15
 CONNECTION_WAIT_PAST_START_SECONDS = 120
 CONNECTION_WAIT_MIN_SECONDS = 120        # a booking taken up late (pressed after the airing began) still waits this long
@@ -1419,23 +1424,31 @@ def wait_for_free_connection(api, job, cfg, sleep=None, now=time.time):
             return False
 
 
-def probe_incoming_stream(api, job, cfg, url, sleep=None):
-    """Probe the incoming stream, trying again a couple of times if it is refused.
+def probe_incoming_stream(api, job, cfg, url, sleep=None, clock=time.time):
+    """Probe the incoming stream, trying again while the provider refuses it.
 
-    A provider can refuse a new connection for a few seconds while a finished one is still
-    counted, so one refusal must not fail the recording.  Returns the probe, None if the job
-    was cancelled while waiting, or raises the last error.
+    A provider can refuse a new connection for a few seconds while a finished one is still counted, or answer a
+    5XX for a minute or two, so a refusal must not fail the recording at once.  After PROBE_ATTEMPTS quick tries it
+    keeps trying every PROBE_LONG_PAUSE_SECONDS until PROBE_PATIENCE_SECONDS have passed, or the booking has under
+    PROBE_MIN_REMAINING_SECONDS left.  Returns the probe, None if the job was cancelled while waiting, or raises
+    the last error.
     """
     sleep = sleep or heartbeat_sleep
-    for attempt in range(1, PROBE_ATTEMPTS + 1):
+    began = clock()
+    attempt = 0
+    while True:
+        attempt += 1
         try:
             return probe_media(url, ffprobe=cfg['ffprobe'], timeout=45)
         except Exception as exc:
-            if attempt == PROBE_ATTEMPTS:
-                raise RuntimeError(f'{exc} (tried {PROBE_ATTEMPTS} times)')
-            print(f'[probe] {job["title"]}: {exc}; trying again in {PROBE_PAUSE_SECONDS}s '
-                  f'(attempt {attempt} of {PROBE_ATTEMPTS})', flush=True)
-            if not sleep(api, job, 'preflight', PROBE_PAUSE_SECONDS, cfg):
+            pause = PROBE_PAUSE_SECONDS if attempt < PROBE_ATTEMPTS else PROBE_LONG_PAUSE_SECONDS
+            now = clock()
+            left = float(job.get('stop_ts') or 0) - now if job.get('stop_ts') else PROBE_MIN_REMAINING_SECONDS + pause + 1
+            if (attempt >= PROBE_ATTEMPTS and now - began + pause > PROBE_PATIENCE_SECONDS) \
+                    or left - pause < PROBE_MIN_REMAINING_SECONDS:
+                raise RuntimeError(f'{exc} (tried {attempt} times)')
+            print(f'[probe] {job["title"]}: {exc}; trying again in {pause}s (attempt {attempt})', flush=True)
+            if not sleep(api, job, 'preflight', pause, cfg):
                 return None
 
 
