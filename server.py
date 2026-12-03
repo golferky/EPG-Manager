@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261204c"
+VERSION = "v20261204d"
 
 app = Flask(__name__)
 
@@ -5371,6 +5371,113 @@ def api_tmdb_episodes():
         return jsonify({'error': error}), status
     _tmdb_episode_cache[cache_key] = {'at': time.time(), 'data': data}
     return jsonify(data)
+
+
+def _tmdb_series_catalog(title):
+    """[(season, number, name)] of every episode of a series from TMDb (specials excluded), or (None, why).  Cached 24 h."""
+    tmdb_key = load_config().get('tmdb_key', '')
+    if not tmdb_key:
+        return None, 'No TMDb key is configured on the dashboard.'
+    clean_title, _year = _plex_title_and_year(title)
+    cache_key = _norm_plex_show(clean_title)
+    cached = _tmdb_episode_cache.get(cache_key)
+    if cached and time.time() - cached['at'] < 86400:
+        data = cached['data']
+    else:
+        data, error, _status = _fetch_tmdb_series(clean_title, tmdb_key)
+        if error:
+            return None, error
+        _tmdb_episode_cache[cache_key] = {'at': time.time(), 'data': data}
+    return [(int(e['season']), int(e['number']), str(e.get('name') or '')) for e in data.get('episodes', [])
+            if e.get('season') and e.get('number')], ''
+
+
+def _plex_show_files(tv_root, title):
+    """{(season, episode): newest file modified time} for one show's folder in Plex, and the folder's name ('' if none)."""
+    want = _norm_plex_show(_plex_title_and_year(title)[0])
+    episode_re = re.compile(r'\bS(\d{1,2})E(\d{1,3})\b', re.I)
+    found, folder_name = {}, ''
+    try:
+        folders = [e for e in os.scandir(tv_root) if e.is_dir() and not e.name.startswith('.')]
+    except OSError:
+        return found, folder_name
+    for folder in folders:
+        if _norm_plex_show(_plex_title_and_year(folder.name)[0]) != want:
+            continue
+        folder_name = folder.name
+        for root, _dirs, files in os.walk(folder.path):
+            for filename in files:
+                if os.path.splitext(filename)[1].lower() not in {'.mp4', '.mkv', '.m4v'}:
+                    continue
+                try:
+                    mtime = os.path.getmtime(os.path.join(root, filename))
+                except OSError:
+                    continue
+                for match in episode_re.finditer(filename):
+                    key = (int(match.group(1)), int(match.group(2)))
+                    found[key] = max(found.get(key, 0), mtime)
+    return found, folder_name
+
+
+def _series_completeness(show, now=None, tv_root=None, catalog=None):
+    """How much of a series Plex has: totals, per season, which episodes are missing and how many arrived this week.
+
+    The episode list comes from TMDb (specials excluded); what Plex has comes from the S01E02 in the file names under the
+    show's folder, with each file's modified time (a filed episode keeps the time it was cut, so 'this week' means cut
+    in the last 7 days).  Read-only.
+    """
+    now = time.time() if now is None else now
+    tv_root = tv_root or _plex_tv_path(load_config())
+    if catalog is None:
+        catalog, why = _tmdb_series_catalog(show)
+        if catalog is None:
+            return {'show': show, 'error': why}
+    if not os.path.isdir(tv_root):
+        return {'show': show, 'error': 'Plex TV is not mounted.'}
+    have, folder = _plex_show_files(tv_root, show)
+    seasons, total, got, recent = {}, 0, 0, 0
+    names = {}
+    for season, number, name in catalog:
+        row = seasons.setdefault(season, {'season': season, 'total': 0, 'have': 0, 'missing': []})
+        row['total'] += 1
+        total += 1
+        names[(season, number)] = name
+        if (season, number) in have:
+            row['have'] += 1
+            got += 1
+            if now - have[(season, number)] <= 7 * 86400:
+                recent += 1
+        else:
+            row['missing'].append({'number': number, 'name': name})
+    extra = sorted(k for k in have if k not in names)
+    return {'show': show, 'folder': folder, 'total': total, 'have': got, 'missing': total - got,
+            'percent': round(100.0 * got / total, 1) if total else 0.0, 'recent_week': recent,
+            'seasons': [seasons[k] for k in sorted(seasons)], 'not_in_catalog': [{'season': a, 'number': b} for a, b in extra]}
+
+
+def _completeness_shows():
+    """The shows worth checking: the 24/7 channels' shows and every show the 24/7 history has captured."""
+    shows = []
+    for channel in _filler_config()['filler_channels']:
+        name = str(channel.get('show') or '').strip()
+        if name and name not in shows and not channel.get('film'):
+            shows.append(name)
+    try:
+        conn = sqlite3.connect(_guide_db_path(), timeout=5)
+        for (name,) in conn.execute("SELECT DISTINCT show FROM filler_captures WHERE show IS NOT NULL AND show != ''"):
+            if name not in shows:
+                shows.append(name)
+        conn.close()
+    except sqlite3.Error:
+        pass
+    return shows
+
+
+@app.route('/epg-web/api/series-completeness')
+def api_series_completeness():
+    """``?show=`` (or every 24/7 show): how complete each series is in Plex.  Read-only."""
+    asked = str(request.args.get('show') or '').strip()
+    return jsonify({'ok': True, 'shows': [_series_completeness(name) for name in ([asked] if asked else _completeness_shows())]})
 
 
 @app.route('/epg-web/api/guide-descriptions')
@@ -13646,6 +13753,14 @@ tr:hover td{background:#141414;}
 
 <!-- STORAGE -->
 <div id="pane-reports" class="pane">
+  <div class="card" style="margin-bottom:12px;">
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px;">
+      <h2 style="margin:0;">📚 Series completeness</h2>
+      <button class="btn btn-ghost btn-sm" style="margin-left:auto;" onclick="loadSeriesCompleteness()">Refresh</button>
+    </div>
+    <p style="font-size:12px;color:#64748b;margin:0 0 10px;">How much of each 24/7 show Plex has, against the show's full episode list. Read-only; nothing is booked.</p>
+    <div id="rep-series"></div>
+  </div>
   <div class="card">
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
       <h2 style="margin:0;">📊 24/7 capture history</h2>
@@ -13882,7 +13997,7 @@ function switchTab(name) {
   if (name === 'conversions') { loadTsFiles(); pollConversions(); }
   if (name === 'storage') loadStorageTab();
   if (name === 'planner') loadPlanner();
-  if (name === 'reports') loadReports();
+  if (name === 'reports') { loadReports(); loadSeriesCompleteness(); }
 }
 
 // ── Settings ──────────────────────────────────────────────────────────────────
@@ -17755,6 +17870,35 @@ function fillerRender(d) {
         + (h.episodes ? ' · ' + h.episodes + ' episode(s): ' + (h.filed || 0) + ' in Plex, ' + (h.held || 0) + ' held' : '')
         + (h.note ? ' · ' + esc(h.note) : '') + '</div>' + fillerEpisodes(h.episode_list)).join('')
     : '';
+}
+function seriesCompletenessHtml(shows) {
+  if (!shows || !shows.length) return '<div style="color:#64748b;font-size:13px;">No 24/7 show chosen yet.</div>';
+  return shows.map(x => {
+    if (x.error) return '<div style="padding:8px 0;border-top:1px solid #1e293b;"><b style="color:#e2e8f0;">' + esc(x.show) + '</b> <span style="color:#fbbf24;">' + esc(x.error) + '</span></div>';
+    const done = x.missing === 0, color = done ? '#86efac' : x.percent >= 90 ? '#fbbf24' : '#60a5fa';
+    const seasons = x.seasons.map(s => {
+      const full = s.missing.length === 0;
+      const miss = s.missing.map(m => '<span title="' + esc(m.name) + '" style="color:#fbbf24;">E' + m.number + '</span>').join(' ');
+      return '<tr style="border-top:1px solid #1e293b;"><td style="padding:3px 8px;color:#e2e8f0;">Season ' + s.season + '</td><td style="padding:3px 8px;text-align:right;color:'
+        + (full ? '#86efac' : '#94a3b8') + ';">' + s.have + ' of ' + s.total + (full ? ' ✓' : '') + '</td><td style="padding:3px 8px;">' + (miss ? 'missing ' + miss : '') + '</td></tr>';
+    }).join('');
+    return '<div style="padding:10px 0;border-top:1px solid #1e293b;"><div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;"><b style="color:#e2e8f0;font-size:14px;">'
+      + esc(x.show) + '</b><span style="color:' + color + ';font-weight:700;">' + x.have + ' of ' + x.total + ' episodes in Plex (' + x.percent + '%)</span>'
+      + '<span style="color:#94a3b8;font-size:12px;">' + (done ? 'complete' : x.missing + ' missing') + (x.recent_week ? ' · +' + x.recent_week + ' this week' : '') + '</span></div>'
+      + '<div style="height:6px;background:#1e293b;border-radius:3px;overflow:hidden;margin:6px 0 8px;"><div style="height:100%;width:' + x.percent + '%;background:' + color + ';"></div></div>'
+      + '<table style="width:100%;border-collapse:collapse;font-size:12px;"><tbody>' + seasons + '</tbody></table>'
+      + (x.not_in_catalog && x.not_in_catalog.length ? '<div style="font-size:11px;color:#64748b;margin-top:4px;">' + x.not_in_catalog.length + ' file(s) in Plex are not in the episode list (a special, or a different numbering).</div>' : '')
+      + '</div>';
+  }).join('');
+}
+async function loadSeriesCompleteness() {
+  const box = document.getElementById('rep-series');
+  if (!box) return;
+  box.innerHTML = '<div style="color:#64748b;font-size:13px;">Counting…</div>';
+  try {
+    const d = await (await fetch('/epg-web/api/series-completeness')).json();
+    box.innerHTML = seriesCompletenessHtml(d.shows);
+  } catch (e) { box.innerHTML = '<div style="color:#64748b;font-size:13px;">Could not load.</div>'; }
 }
 function repHours(seconds) { return (seconds / 3600).toFixed(1) + ' h'; }
 // Reports tab: the summary tiles, days and weeks are clickable.  A tile filters the list below; a date or week opens its captures

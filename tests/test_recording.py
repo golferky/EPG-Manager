@@ -8279,3 +8279,94 @@ class FillerWhenShowsTheDateTests(unittest.TestCase):
         self.assertIn("Dec", text, out.stderr)
         self.assertIn("3", text)
         self.assertIn("Thu", text)
+
+
+class SeriesCompletenessTests(unittest.TestCase):
+    CATALOG = [(1, 1, "Pilot"), (1, 2, "The Dog"), (1, 3, "Neighbors"), (2, 1, "Dinner"), (2, 2, "Golf")]
+
+    def setUp(self):
+        import tempfile
+        self.root = tempfile.mkdtemp()
+        self.show = os.path.join(self.root, "Everybody Loves Raymond (1996)")
+        os.makedirs(os.path.join(self.show, "Season 01"))
+        os.makedirs(os.path.join(self.show, "Season 02"))
+        self.now = 1_000_000_000.0
+
+    def _file(self, season, episode, age_days=1, folder=None):
+        path = os.path.join(folder or self.show, "Season %02d" % season,
+                            "Everybody Loves Raymond - S%02dE%02d - X.mp4" % (season, episode))
+        with open(path, "wb") as handle:
+            handle.write(b"x")
+        os.utime(path, (self.now - age_days * 86400, self.now - age_days * 86400))
+
+    def _check(self, **kw):
+        return server._series_completeness("Everybody Loves Raymond", now=self.now, tv_root=self.root, catalog=self.CATALOG, **kw)
+
+    def test_totals_missing_episodes_and_the_week(self):
+        self._file(1, 1, age_days=2); self._file(1, 3, age_days=30); self._file(2, 1, age_days=1)
+        out = self._check()
+        self.assertEqual((out["total"], out["have"], out["missing"], out["percent"]), (5, 3, 2, 60.0))
+        self.assertEqual(out["recent_week"], 2)                                  # S01E01 and S02E01 are within 7 days
+        seasons = {s["season"]: s for s in out["seasons"]}
+        self.assertEqual([m["number"] for m in seasons[1]["missing"]], [2])
+        self.assertEqual(seasons[1]["missing"][0]["name"], "The Dog")
+        self.assertEqual([m["number"] for m in seasons[2]["missing"]], [2])
+        self.assertEqual(out["folder"], "Everybody Loves Raymond (1996)")
+
+    def test_a_complete_series_and_files_outside_the_list(self):
+        for season, number, _n in self.CATALOG:
+            self._file(season, number)
+        os.makedirs(os.path.join(self.show, "Season 09"), exist_ok=True)
+        self._file(9, 9)
+        out = self._check()
+        self.assertEqual((out["missing"], out["percent"]), (0, 100.0))
+        self.assertEqual(out["not_in_catalog"], [{"season": 9, "number": 9}])
+
+    def test_a_show_with_no_folder_has_everything_missing_and_an_unmounted_tv_root_is_said(self):
+        out = server._series_completeness("Some Other Show", now=self.now, tv_root=self.root, catalog=self.CATALOG)
+        self.assertEqual((out["have"], out["missing"]), (0, 5))
+        out = server._series_completeness("X", now=self.now, tv_root="/no/such/place", catalog=self.CATALOG)
+        self.assertIn("not mounted", out["error"])
+
+    def test_no_catalog_is_reported_not_guessed(self):
+        with mock.patch.object(server, "_tmdb_series_catalog", return_value=(None, "No TMDb key is configured on the dashboard.")):
+            out = server._series_completeness("Everybody Loves Raymond", tv_root=self.root)
+        self.assertEqual(out["error"], "No TMDb key is configured on the dashboard.")
+
+    def test_the_shows_to_check_are_the_24_7_channels_and_the_history(self):
+        with mock.patch.object(server, "_filler_config", return_value={"filler_channels": [
+                {"channel_id": "a", "show": "Everybody Loves Raymond"}, {"channel_id": "b", "show": "Some Film Channel", "film": True}]}):
+            self.assertEqual(server._completeness_shows()[0], "Everybody Loves Raymond")
+            self.assertNotIn("Some Film Channel", server._completeness_shows())
+
+    def test_the_endpoint_answers_for_one_show(self):
+        with mock.patch.object(server, "_series_completeness", return_value={"show": "X", "total": 1, "have": 1}):
+            data = server.app.test_client().get("/epg-web/api/series-completeness?show=X").get_json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["shows"][0]["show"], "X")
+
+
+class SeriesCompletenessCardTests(unittest.TestCase):
+    def test_the_card_names_the_numbers_and_the_missing_episodes(self):
+        import re as _re, subprocess, textwrap
+        html = server.app.test_client().get("/epg-web/").get_data(as_text=True)
+        script = max(_re.findall(r"<script[^>]*>(.*?)</script>", html, flags=_re.S), key=len)
+        a = script.index("function seriesCompletenessHtml")
+        code = script[a:script.index("async function loadSeriesCompleteness", a)]
+        harness = textwrap.dedent("""
+            global.esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+            %s
+            const html = seriesCompletenessHtml([
+              {show: 'Raymond', total: 5, have: 3, missing: 2, percent: 60, recent_week: 2, not_in_catalog: [],
+               seasons: [{season: 1, total: 3, have: 3, missing: []}, {season: 2, total: 2, have: 0, missing: [{number: 1, name: 'Dinner'}, {number: 2, name: 'Golf'}]}]},
+              {show: 'Other', error: 'No TMDb key is configured on the dashboard.'}]);
+            if (html.indexOf('3 of 5 episodes in Plex (60%%)') < 0) throw new Error('totals');
+            if (html.indexOf('2 missing') < 0 || html.indexOf('+2 this week') < 0) throw new Error('missing / week');
+            if (html.indexOf('E1</span>') < 0 || html.indexOf('title="Dinner"') < 0) throw new Error('missing episodes with names');
+            if (html.indexOf('3 of 3 ✓') < 0) throw new Error('a complete season is ticked');
+            if (html.indexOf('No TMDb key') < 0) throw new Error('an error is shown');
+            if (seriesCompletenessHtml([]).indexOf('No 24/7 show') < 0) throw new Error('empty message');
+            console.log('ok');
+        """) % code
+        out = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.stdout.strip(), "ok", out.stderr)
