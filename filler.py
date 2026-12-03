@@ -474,6 +474,10 @@ def identify_and_file(cfg, files, info, log=print):
         notes.extend(auto_notes)
     outcomes = dict(outcomes, **direct)
     info['episode_list'] = episode_list(files, final_names, outcomes)
+    already = sum(1 for e in info['episode_list'] if e['state'] in ('already', 'repeat'))
+    held = sum(1 for e in info['episode_list'] if e['state'] == 'held')      # only what needs a look, not copies Plex already has
+    if already:
+        notes.append('%d already in Plex' % already)
     return filed, held, notes
 
 
@@ -507,7 +511,8 @@ def name_held_episodes(cfg, show, plex_ready, log=print):
     try:
         import identify_all
         result = identify_all.run(show, str(holding_folder(cfg, show)), cfg, cfg['server_url'], apply_it=True,
-                                  say=lambda text: log('[filler] ' + text) if text.startswith(('filed', 'ALREADY', 'SKIPPED', '   ')) else None)
+                                  say=lambda text: log('[filler] ' + text) if text.startswith(('filed', 'ALREADY', 'SKIPPED', '   ', 'deleted', 'KEPT')) else None,
+                                  prune_days=int(cfg.get('duplicate_keep_days', 7) or 0))
     except Exception as exc:
         return 0, [f'automatic naming failed: {exc}'], {}
     log('[filler] automatic naming: asked %d, filed %d, already in Plex %d, %d left to check'
@@ -515,6 +520,10 @@ def name_held_episodes(cfg, show, plex_ready, log=print):
     notes = []
     if result['error']:
         notes.append('automatic naming stopped: ' + result['error'])
+    if result.get('deleted'):
+        log('[filler] deleted %d duplicate video(s) older than %s days (their Plex copies are there)' % (result['deleted'], cfg.get('duplicate_keep_days', 7)))
+    if result.get('kept_larger'):
+        notes.append('%d duplicate(s) kept: bigger than the Plex copy' % len(result['kept_larger']))
     return result['filed'], notes, result.get('outcomes') or {}
 
 
