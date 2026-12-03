@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261203a"
+VERSION = "v20261203b"
 
 app = Flask(__name__)
 
@@ -8134,6 +8134,69 @@ def _drop_wrong_year_bookings(apply_it=True, now=None):
     return found
 
 
+def _same_channel_family(name_a, name_b):
+    """True when two channel names are the same network's feeds (``MGM+ Hits HD`` and ``MGM+ HITS``)."""
+    def stem(value):
+        base = _channel_match_base(value or '')
+        return base[:-2] if base.endswith('hd') else base
+    a, b = stem(name_a), stem(name_b)
+    return len(a) >= 4 and len(b) >= 4 and (a == b or a.startswith(b) or b.startswith(a))
+
+
+@app.route('/epg-web/api/guide-listings')
+def api_guide_listings():
+    """What the guide holds for one showing: every listing within half an hour of it with the same title (any channel)
+    or on the same network's feeds, with year, type and the start of the description.  Read-only; for the programme
+    window's "What the guide says" section.  ``?title=&start_ts=&channel_id=``."""
+    title = str(request.args.get('title') or '').strip()
+    channel_id = str(request.args.get('channel_id') or '')
+    try:
+        start = float(request.args.get('start_ts'))
+    except (TypeError, ValueError):
+        return jsonify({'ok': False, 'error': 'start_ts is required'}), 400
+    fmt = '%Y%m%d%H%M%S'
+    lo = datetime.fromtimestamp(start - 1800, timezone.utc).strftime(fmt)
+    hi = datetime.fromtimestamp(start + 1800, timezone.utc).strftime(fmt)
+    try:
+        conn = sqlite3.connect(_guide_db_path(), timeout=5)
+        conn.row_factory = sqlite3.Row
+        own = conn.execute('SELECT channel_name FROM guide_channels WHERE channel_id=?', (channel_id,)).fetchone()
+        own_name = own['channel_name'] if own else ''
+        family = [r['channel_id'] for r in conn.execute('SELECT channel_id, channel_name FROM guide_channels')
+                  if own_name and _same_channel_family(own_name, r['channel_name'])][:30]
+        if channel_id and channel_id not in family:
+            family.append(channel_id)
+        marks = ','.join('?' for _ in family) or "''"
+        rows = conn.execute(
+            'SELECT channel_id, channel_name, title, start_utc, end_utc, prog_type, year, desc FROM guide '
+            'WHERE start_utc BETWEEN ? AND ? AND (lower(title)=lower(?) OR channel_id IN (' + marks + ')) '
+            'ORDER BY channel_name, start_utc LIMIT 60', [lo, hi, title] + family).fetchall()
+        conn.close()
+    except sqlite3.Error as exc:
+        return jsonify({'ok': False, 'error': str(exc)}), 503
+    items, years = [], set()
+    for row in rows:
+        try:
+            began = datetime.strptime(row['start_utc'], fmt).replace(tzinfo=timezone.utc).timestamp()
+            ended = datetime.strptime(row['end_utc'], fmt).replace(tzinfo=timezone.utc).timestamp()
+        except (TypeError, ValueError):
+            continue
+        year = _clean_year(row['year'])
+        same_title = (row['title'] or '').strip().lower() == title.lower()
+        if year and same_title and abs(began - start) <= 900:
+            years.add(year)
+        items.append({'channel': row['channel_name'] or row['channel_id'], 'title': row['title'] or '',
+                      'when': _local_dt(began).strftime('%-I:%M %p') + ' to ' + _local_dt(ended).strftime('%-I:%M %p'),
+                      'type': row['prog_type'] or '', 'year': year, 'desc': (row['desc'] or '')[:220],
+                      'clicked': row['channel_id'] == channel_id and abs(began - start) < 60 and same_title})
+    note = ''
+    if len(years) > 1 and max(int(y) for y in years) - min(int(y) for y in years) > 1:
+        note = 'The listings for this showing name different years (' + ' and '.join(sorted(years)) + '): they are not the same film.'
+    elif items and any(not i['year'] for i in items if i['title'].strip().lower() == title.lower()) and years:
+        note = 'Some listings for this showing give no year; the ones that do say ' + ', '.join(sorted(years)) + '.'
+    return jsonify({'ok': True, 'listings': items, 'note': note})
+
+
 @app.route('/epg-web/api/recording-year-check', methods=['POST'])
 def api_recording_year_check():
     """``{}`` lists the queued film bookings whose year the guide now contradicts; ``{"apply": true}`` drops them."""
@@ -12944,6 +13007,11 @@ tr:hover td{background:#141414;}
       </div>
       <!-- Why the showing that was clicked cannot be recorded (otherwise it is skipped without a word) -->
       <div id="pm-record-why" style="display:none;border-top:1px solid #1e293b;padding:10px 20px;background:#1f1a0b;color:#fbbf24;font-size:13px;"></div>
+      <!-- What every listing for this showing says (year, type, description), loaded when opened -->
+      <div id="pm-guide-wrap" style="display:none;border-top:1px solid #1e293b;padding:8px 20px;">
+        <div id="pm-guide-head" onclick="toggleGuideListings()" style="cursor:pointer;font-size:11px;font-weight:600;color:#64748b;text-transform:uppercase;letter-spacing:.05em;">▸ What the guide says about this showing</div>
+        <div id="pm-guide-body" style="display:none;margin-top:8px;font-size:12px;max-height:200px;overflow-y:auto;"></div>
+      </div>
       <!-- Next usable provider airing (featured) -->
       <div id="pm-next-wrap" style="display:none;border-top:1px solid #1e293b;padding:14px 20px;background:#0f1923;">
         <div id="pm-next-heading" style="font-size:11px;font-weight:600;color:#3b82f6;text-transform:uppercase;letter-spacing:.05em;margin-bottom:8px;">📡 Next Available Stream</div>
@@ -15646,6 +15714,7 @@ async function openProg(p) {
   if (!keepImmediateAction) document.getElementById('pm-next-wrap').style.display = 'none';
   document.getElementById('pm-airings-wrap').style.display = 'none';
   document.getElementById('pm-record-why').style.display = 'none';
+  resetGuideListings();
   // Wanted must not depend on the optional airing lookup succeeding.  It is
   // especially useful for an on-now programme with no later guide listing.
   const showWantedAction = (isSeries = p.season_num != null) => {
@@ -16384,6 +16453,35 @@ async function removeCustomPath(idx) {
   loadStorageTab();
 }
 
+function resetGuideListings() {
+  const p = _currentProg;
+  document.getElementById('pm-guide-wrap').style.display = p && p.start_ts ? 'block' : 'none';
+  const body = document.getElementById('pm-guide-body');
+  body.style.display = 'none'; body.innerHTML = '';
+  document.getElementById('pm-guide-head').textContent = '▸ What the guide says about this showing';
+}
+async function toggleGuideListings() {
+  const body = document.getElementById('pm-guide-body'), head = document.getElementById('pm-guide-head');
+  if (body.style.display !== 'none') { body.style.display = 'none'; head.textContent = '▸ What the guide says about this showing'; return; }
+  const p = _currentProg;
+  if (!p) return;
+  head.textContent = '▾ What the guide says about this showing';
+  body.style.display = 'block';
+  body.innerHTML = '<span style="color:#64748b;">Loading…</span>';
+  try {
+    const q = new URLSearchParams({title: p.title, start_ts: p.start_ts, channel_id: p.channel_id || ''});
+    const d = await (await fetch('/epg-web/api/guide-listings?' + q)).json();
+    if (_currentProg !== p) return;
+    if (!d.ok) { body.textContent = d.error || 'Could not load.'; return; }
+    let html = d.note ? '<div style="color:#fbbf24;margin-bottom:6px;">' + esc(d.note) + '</div>' : '';
+    html += (d.listings || []).map(i => '<div style="padding:5px 8px;margin-bottom:4px;border-radius:4px;background:#0f1923;border:1px solid '
+      + (i.clicked ? '#3b82f6' : '#1e293b') + ';"><b style="color:#e2e8f0;">' + esc(i.channel) + '</b> <span style="color:#94a3b8;">' + esc(i.when)
+      + '</span> <span style="color:#a5b4fc;">' + esc(i.title) + '</span> <span style="color:#fcd34d;">' + (i.year ? esc(i.year) : 'no year') + '</span>'
+      + (i.type ? ' <span style="color:#64748b;">' + esc(i.type) + '</span>' : '')
+      + '<div style="color:#94a3b8;margin-top:2px;">' + (i.desc ? esc(i.desc) : 'no description') + '</div></div>').join('');
+    body.innerHTML = html || '<span style="color:#64748b;">The guide holds nothing for this showing.</span>';
+  } catch (e) { body.textContent = 'Could not load the listings.'; }
+}
 function closeProg() {
   document.getElementById('prog-modal-overlay').style.display = 'none';
   // reset play button for next open (VLC keeps running)
