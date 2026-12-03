@@ -7878,3 +7878,66 @@ class NotRecordedDoesNotCountAgainstAChannelTests(unittest.TestCase):
         self.assertTrue(server._counts_after_reset(
             resets, "c", 1, "Not recorded: its stream was blocked after it delivered the wrong programme"))
         self.assertFalse(server._counts_after_reset({"c": 100.0}, "c", 50.0, "Stream dropped"))   # before a reset
+
+
+class GuideListingsEndpointTests(unittest.TestCase):
+    """The programme window's "What the guide says" section: the Death Wish case, two listings for one slot."""
+
+    def setUp(self):
+        server._init_recordings_table()
+        conn = sqlite3.connect(server._guide_db_path())
+        conn.execute("DELETE FROM guide WHERE channel_id LIKE 'gl-%'")
+        conn.execute("DELETE FROM guide_channels WHERE channel_id LIKE 'gl-%'")
+        for cid, name in (("gl-hd", "MGM+ Hits HD"), ("gl-pr", "MGM+ HITS"), ("gl-x", "Other Channel")):
+            conn.execute("INSERT INTO guide_channels(channel_id, channel_name) VALUES (?,?)", (cid, name))
+        self.start = 1796247000.0
+        key = time.strftime("%Y%m%d%H%M%S", time.gmtime(self.start))
+        end = time.strftime("%Y%m%d%H%M%S", time.gmtime(self.start + 6600))
+        rows = (("gl-hd", "MGM+ Hits HD", "Death Wish", "MV", "2018", "Dr. Paul Kersey is a surgeon"),
+                ("gl-pr", "MGM+ HITS", "Death Wish", None, None, "A New York architect (Charles Bronson)"),
+                ("gl-x", "Other Channel", "Death Wish", "MV", "1974", "Elsewhere"),
+                ("gl-x", "Other Channel", "Something Else", "MV", "2001", "Not related"))
+        for cid, name, title, ptype, year, desc in rows:
+            conn.execute("INSERT INTO guide(title, channel_id, channel_name, start_utc, end_utc, desc, category, prog_type, year) "
+                         "VALUES (?,?,?,?,?,?,?,?,?)", (title, cid, name, key, end, desc, "", ptype, year))
+        conn.commit(); conn.close()
+
+    def tearDown(self):
+        conn = sqlite3.connect(server._guide_db_path())
+        conn.execute("DELETE FROM guide WHERE channel_id LIKE 'gl-%'")
+        conn.execute("DELETE FROM guide_channels WHERE channel_id LIKE 'gl-%'")
+        conn.commit(); conn.close()
+
+    def _get(self, **extra):
+        args = {"title": "Death Wish", "start_ts": self.start, "channel_id": "gl-hd"}
+        args.update(extra)
+        return server.app.test_client().get("/epg-web/api/guide-listings", query_string=args)
+
+    def test_both_feeds_of_the_network_are_listed_and_the_clicked_one_is_marked(self):
+        data = self._get().get_json()
+        by_channel = {i["channel"]: i for i in data["listings"]}
+        self.assertIn("MGM+ Hits HD", by_channel)
+        self.assertIn("MGM+ HITS", by_channel)
+        self.assertTrue(by_channel["MGM+ Hits HD"]["clicked"])
+        self.assertFalse(by_channel["MGM+ HITS"]["clicked"])
+        self.assertEqual(by_channel["MGM+ Hits HD"]["year"], "2018")
+        self.assertEqual(by_channel["MGM+ HITS"]["year"], "")
+        self.assertIn("Bronson", by_channel["MGM+ HITS"]["desc"])
+
+    def test_different_years_for_the_same_slot_are_called_out(self):
+        data = self._get().get_json()
+        self.assertIn("1974", data["note"])
+        self.assertIn("2018", data["note"])
+        self.assertIn("not the same film", data["note"])
+
+    def test_an_unrelated_title_on_another_channel_is_left_out(self):
+        titles = [i["title"] for i in self._get().get_json()["listings"]]
+        self.assertNotIn("Something Else", titles)
+
+    def test_a_missing_start_is_refused(self):
+        self.assertEqual(server.app.test_client().get("/epg-web/api/guide-listings?title=x").status_code, 400)
+
+    def test_channel_family_matching(self):
+        self.assertTrue(server._same_channel_family("MGM+ Hits HD", "MGM+ HITS"))
+        self.assertFalse(server._same_channel_family("MGM+ Hits HD", "MGM+ Drive-In"))
+        self.assertFalse(server._same_channel_family("", "MGM+ HITS"))
