@@ -8329,7 +8329,7 @@ class SeriesCompletenessTests(unittest.TestCase):
         self.assertIn("not mounted", out["error"])
 
     def test_no_catalog_is_reported_not_guessed(self):
-        with mock.patch.object(server, "_tmdb_series_catalog", return_value=(None, "No TMDb key is configured on the dashboard.")):
+        with mock.patch.object(server, "_tmdb_episode_list", return_value=(None, "No TMDb key is configured on the dashboard.")):
             out = server._series_completeness("Everybody Loves Raymond", tv_root=self.root)
         self.assertEqual(out["error"], "No TMDb key is configured on the dashboard.")
 
@@ -8338,6 +8338,24 @@ class SeriesCompletenessTests(unittest.TestCase):
                 {"channel_id": "a", "show": "Everybody Loves Raymond"}, {"channel_id": "b", "show": "Some Film Channel", "film": True}]}):
             self.assertEqual(server._completeness_shows()[0], "Everybody Loves Raymond")
             self.assertNotIn("Some Film Channel", server._completeness_shows())
+
+    def test_the_whole_path_works_without_a_supplied_catalog_and_the_name_is_not_reused(self):
+        # a second function with the same name once shadowed the new one and made the endpoint answer 500
+        import re as _re
+        with open(os.path.join(os.path.dirname(server.__file__), "server.py"), encoding="utf-8") as handle:
+            source = handle.read()
+        names = _re.findall(r"^def (\w+)\(", source, flags=_re.M)
+        self.assertEqual([n for n in set(names) if names.count(n) > 1], [])
+        self._file(1, 1)
+        data = {"episodes": [{"season": 1, "number": 1, "name": "Pilot"}, {"season": 1, "number": 2, "name": "B"}]}
+        cfg = dict(server.load_config(), tmdb_key="k", plex_tv_path=self.root)
+        server._tmdb_episode_cache.clear()
+        with mock.patch.object(server, "load_config", return_value=cfg), \
+             mock.patch.object(server, "_fetch_tmdb_series", return_value=(data, "", 200)):
+            response = server.app.test_client().get("/epg-web/api/series-completeness?show=Everybody%20Loves%20Raymond")
+        self.assertEqual(response.status_code, 200)
+        out = response.get_json()["shows"][0]
+        self.assertEqual((out["have"], out["total"]), (1, 2))
 
     def test_the_endpoint_answers_for_one_show(self):
         with mock.patch.object(server, "_series_completeness", return_value={"show": "X", "total": 1, "have": 1}):
