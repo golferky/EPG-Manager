@@ -7861,3 +7861,20 @@ class FillerEpisodeListAndPlannerTests(unittest.TestCase):
                         "episode_list": [{"when": "07:33", "code": "S03E05", "title": "The Visit", "state": "filed"}]})
             history = client.get("/epg-web/api/filler").get_json()["history"]
         self.assertEqual(history[0]["episode_list"][0]["title"], "The Visit")
+
+
+class NotRecordedDoesNotCountAgainstAChannelTests(unittest.TestCase):
+    def test_a_booking_we_chose_not_to_record_never_counts(self):
+        resets = {}
+        for reason in ('Not recorded: it overlapped "X" on the only primestreams connection',
+                       'Not recorded: a film needed the only free streaming connection at this time',
+                       'Not recorded: the guide now says this airing of "Death Wish" is the 2018 film, not the 1974 one'):
+            self.assertFalse(server._counts_after_reset(resets, "c", 1e12, reason))
+
+    def test_a_real_failure_and_a_wrong_programme_still_count(self):
+        resets = {}
+        self.assertTrue(server._counts_after_reset(resets, "c", 1e12, "Stream dropped after 4 minutes"))
+        self.assertTrue(server._counts_after_reset(resets, "c", 1e12, ""))
+        self.assertTrue(server._counts_after_reset(
+            resets, "c", 1, "Not recorded: its stream was blocked after it delivered the wrong programme"))
+        self.assertFalse(server._counts_after_reset({"c": 100.0}, "c", 50.0, "Stream dropped"))   # before a reset

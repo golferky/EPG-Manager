@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261202d"
+VERSION = "v20261203a"
 
 app = Flask(__name__)
 
@@ -6355,9 +6355,13 @@ def _counts_after_reset(resets, channel_id, start, reason=''):
 
     A failure for the wrong programme stays counted: that is a real provider problem, not one of our own bugs.
     """
-    if start >= (resets or {}).get(channel_id, 0):
+    text = str(reason or '').lower()
+    if 'wrong programme' in text:
         return True
-    return 'wrong programme' in str(reason or '').lower()
+    if text.startswith('not recorded:'):
+        return False                  # a booking the dashboard chose not to record (overlap, a film needed the connection,
+                                      # the guide's year contradicted it): the channel never failed, so it does not count
+    return start >= (resets or {}).get(channel_id, 0)
 
 
 def _channel_resets():
