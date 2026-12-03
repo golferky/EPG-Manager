@@ -2591,16 +2591,56 @@ class IncomingProbeTests(unittest.TestCase):
         self.assertEqual(result, {"duration": 0})
         self.assertEqual(len(calls), 3)
 
-    def test_it_gives_up_after_the_last_attempt_with_the_reason(self):
+    def test_it_gives_up_after_the_patience_with_the_reason(self):
+        now = [1000.0]
+        def sleep(api, job, stage, seconds, cfg, **k):
+            now[0] += seconds
+            return True
+        calls = []
         def probe(url, ffprobe="ffprobe", timeout=30):
-            raise RuntimeError("ffprobe failed for incoming stream: Server returned 403 Forbidden")
+            calls.append(1)
+            raise RuntimeError("ffprobe failed for incoming stream: Server returned 5XX Server Error reply")
         with mock.patch.object(recording_agent, "probe_media", probe):
             with self.assertRaises(RuntimeError) as caught:
                 recording_agent.probe_incoming_stream(
-                    None, {"title": "Film", "id": "j1"}, {"ffprobe": "ffprobe"}, "http://x",
-                    sleep=lambda *a, **k: True)
-        self.assertIn("403", str(caught.exception))
-        self.assertIn("tried 3 times", str(caught.exception))
+                    None, {"title": "Film", "id": "j1", "stop_ts": 1000 + 7200}, {"ffprobe": "ffprobe"},
+                    "http://x", sleep=sleep, clock=lambda: now[0])
+        self.assertIn("5XX", str(caught.exception))
+        self.assertIn("times)", str(caught.exception))
+        self.assertGreater(len(calls), 3)
+        self.assertLessEqual(now[0] - 1000, recording_agent.PROBE_PATIENCE_SECONDS)
+
+    def test_it_stops_retrying_when_the_booking_is_nearly_over(self):
+        now = [1000.0]
+        def sleep(api, job, stage, seconds, cfg, **k):
+            now[0] += seconds
+            return True
+        def probe(url, ffprobe="ffprobe", timeout=30):
+            raise RuntimeError("ffprobe failed for incoming stream: Server returned 5XX")
+        with mock.patch.object(recording_agent, "probe_media", probe):
+            with self.assertRaises(RuntimeError):
+                recording_agent.probe_incoming_stream(
+                    None, {"title": "Film", "id": "j1", "stop_ts": 1000 + 400}, {"ffprobe": "ffprobe"},
+                    "http://x", sleep=sleep, clock=lambda: now[0])
+        self.assertLess(now[0] - 1000, 200)
+
+    def test_a_refusal_that_clears_after_several_tries_succeeds(self):
+        now = [1000.0]
+        calls = []
+        def sleep(api, job, stage, seconds, cfg, **k):
+            now[0] += seconds
+            return True
+        def probe(url, ffprobe="ffprobe", timeout=30):
+            calls.append(1)
+            if len(calls) < 6:
+                raise RuntimeError("ffprobe failed for incoming stream: Server returned 5XX")
+            return {"duration": 0}
+        with mock.patch.object(recording_agent, "probe_media", probe):
+            result = recording_agent.probe_incoming_stream(
+                None, {"title": "Film", "id": "j1", "stop_ts": 1000 + 7200}, {"ffprobe": "ffprobe"},
+                "http://x", sleep=sleep, clock=lambda: now[0])
+        self.assertEqual(result, {"duration": 0})
+        self.assertEqual(len(calls), 6)
 
     def test_a_cancelled_job_stops_waiting(self):
         def probe(url, ffprobe="ffprobe", timeout=30):

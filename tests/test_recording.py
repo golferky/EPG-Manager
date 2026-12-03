@@ -5996,10 +5996,11 @@ class FilmFirstSlotsTests(unittest.TestCase):
         conn.close()
         return db
 
-    def _run(self, db, carried=None, apply_it=True, primestreams_slots=1):
+    def _run(self, db, carried=None, apply_it=True, primestreams_slots=1, prefer=False):
         carried = self.CARRIED if carried is None else carried
         source = lambda provider, cid, stop, expiry: ("77", "ts") if cid in carried[provider] else None
         with mock.patch.object(server, "_guide_db_path", return_value=db), \
+             mock.patch.object(server, "_prefer_eaglecast", return_value=prefer), \
              mock.patch.object(server, "_eaglecast_enabled", return_value=True), \
              mock.patch.object(server, "_primestreams_enabled", return_value=True), \
              mock.patch.object(server, "_eaglecast_expiry", return_value=(None, "")), \
@@ -6040,6 +6041,20 @@ class FilmFirstSlotsTests(unittest.TestCase):
         self.assertTrue(result["moves"])
         self.assertEqual(self._state(db), before)
         self.assertNotIn("late", [m["id"] for m in result["moves"]] + [e["id"] for e in result["not_recorded"]])
+
+    def test_prefer_eaglecast_moves_a_queued_episode_to_eaglecast_and_falls_back(self):
+        t = time.time() + 86400
+        db = self._db([("e1", "Show", "c1", "c1", t, t + 3600, "primestreams", 1, 1, 1),
+                       ("e2", "Show", "c2", "c2", t + 60, t + 3700, "primestreams", 1, 2, 1)])
+        result = self._run(db, prefer=True)
+        self.assertEqual(self._state(db), {"e1": ("eaglecast", "queued"), "e2": ("primestreams", "queued")})
+        self.assertEqual([m["id"] for m in result["moves"]], ["e1"])
+
+    def test_prefer_eaglecast_is_on_by_default_and_can_be_switched_off(self):
+        with mock.patch.object(server, "load_config", return_value={}):
+            self.assertTrue(server._prefer_eaglecast())
+        with mock.patch.object(server, "load_config", return_value={"prefer_eaglecast": False}):
+            self.assertFalse(server._prefer_eaglecast())
 
     def test_two_episodes_that_clash_are_left_alone_and_a_channel_nobody_carries_is_never_dropped(self):
         t = time.time() + 86400
