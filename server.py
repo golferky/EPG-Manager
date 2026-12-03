@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261203c"
+VERSION = "v20261203d"
 
 app = Flask(__name__)
 
@@ -3225,9 +3225,8 @@ def api_status():
                     'guide_completed': _startup_status['completed'],
                     'guide_total': _startup_status['total'], **extra})
 
-@app.route('/epg-web/api/disk')
-def api_disk():
-    cfg = load_config()
+def _disk_results(cfg):
+    """One entry per disk: label, mount, total, used, free, pct (or an error), as the Storage tab and the growth history use."""
     # Built-in paths from config
     checks = [
         *([('NAS \u2013 recordings folder', cfg['rec_path'])] if 'rec_path' in cfg else []),
@@ -3237,8 +3236,6 @@ def api_disk():
     # Add any custom monitored paths
     for cp in cfg.get('disk_custom_paths', []):
         checks.append((cp.get('label','Custom'), cp.get('path','')))
-    warn_yellow = int(cfg.get('disk_warn_yellow', 75))
-    warn_red    = int(cfg.get('disk_warn_red',    90))
     results = []
     seen = set()
     for label, path in checks:
@@ -3311,8 +3308,115 @@ def api_disk():
                             'used': used, 'free': disk['free'], 'pct': round(used / disk['total'] * 100, 1)})
     else:
         results.append({'label': 'Mac mini disks', 'error': 'the recorder has not reported its disks (is it connected?)'})
-    return jsonify({'ok': True, 'disks': results,
-                    'warn_yellow': warn_yellow, 'warn_red': warn_red})
+    return results
+
+
+@app.route('/epg-web/api/disk')
+def api_disk():
+    cfg = load_config()
+    return jsonify({'ok': True, 'disks': _disk_results(cfg),
+                    'warn_yellow': int(cfg.get('disk_warn_yellow', 75)),
+                    'warn_red': int(cfg.get('disk_warn_red', 90))})
+
+
+# ── Disk growth history ───────────────────────────────────────────────────────
+DISK_HISTORY_MIN_GAP = 50 * 60              # one reading per disk per hour (a call inside this gap adds nothing)
+GROWTH_PERIODS = (('day', 86400), ('week', 7 * 86400), ('month', 30 * 86400), ('year', 365 * 86400))
+
+
+def _disk_history_table(conn):
+    conn.execute('''CREATE TABLE IF NOT EXISTS disk_history (
+        label TEXT NOT NULL, ts REAL NOT NULL, used_bytes INTEGER, total_bytes INTEGER)''')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_disk_history ON disk_history(label, ts)')
+
+
+def _record_disk_history(now=None, results=None, db_path=None):
+    """Save one reading of every disk that can be measured (used and total bytes).  Returns how many were saved."""
+    now = time.time() if now is None else now
+    if results is None:
+        results = _disk_results(load_config())
+    saved = 0
+    conn = sqlite3.connect(db_path or _guide_db_path(), timeout=10)
+    try:
+        conn.execute('PRAGMA busy_timeout=10000')
+        _disk_history_table(conn)
+        for disk in results:
+            if disk.get('error') or not disk.get('total'):
+                continue
+            last = conn.execute('SELECT MAX(ts) FROM disk_history WHERE label=?', (disk['label'],)).fetchone()[0]
+            if last is not None and now - float(last) < DISK_HISTORY_MIN_GAP:
+                continue
+            conn.execute('INSERT INTO disk_history(label, ts, used_bytes, total_bytes) VALUES (?,?,?,?)',
+                         (disk['label'], now, int(disk['used']), int(disk['total'])))
+            saved += 1
+        conn.commit()
+    finally:
+        conn.close()
+    return saved
+
+
+def _disk_growth(now=None, db_path=None):
+    """Net growth of each disk's used space over a day, week, month, year and since tracking began.
+
+    A period reaches back to the last reading at or before its start.  When tracking is younger than the period the
+    figure is measured from the first reading and flagged ``partial`` (with the days it really covers).  ``full_in_days``
+    projects when the disk fills at the recent rate (the month, or everything so far), or None when it is not growing.
+    """
+    now = time.time() if now is None else now
+    out = []
+    conn = sqlite3.connect(db_path or _guide_db_path(), timeout=10)
+    try:
+        _disk_history_table(conn)
+        labels = [r[0] for r in conn.execute('SELECT DISTINCT label FROM disk_history ORDER BY label')]
+        for label in labels:
+            rows = conn.execute('SELECT ts, used_bytes, total_bytes FROM disk_history WHERE label=? ORDER BY ts', (label,)).fetchall()
+            if not rows:
+                continue
+            first, latest = rows[0], rows[-1]
+            periods = {}
+            for name, seconds in GROWTH_PERIODS:
+                before = [r for r in rows if r[0] <= latest[0] - seconds]
+                base = before[-1] if before else first
+                span = latest[0] - base[0]
+                periods[name] = ({'delta': latest[1] - base[1], 'days': round(span / 86400, 1), 'partial': not before}
+                                 if span >= 3600 else None)
+            span_all = latest[0] - first[0]
+            lifetime = ({'delta': latest[1] - first[1], 'days': round(span_all / 86400, 1)} if span_all >= 3600 else None)
+            rate_basis = periods['month'] or lifetime
+            full_in = None
+            if rate_basis and rate_basis['days'] >= 1:
+                per_day = rate_basis['delta'] / rate_basis['days']
+                free = latest[2] - latest[1]
+                if per_day > 0 and free > 0:
+                    full_in = int(free / per_day)
+            out.append({'label': label, 'used': latest[1], 'total': latest[2], 'free': latest[2] - latest[1],
+                        'since': first[0], 'periods': periods, 'lifetime': lifetime, 'full_in_days': full_in})
+    finally:
+        conn.close()
+    return out
+
+
+def _disk_history_loop():
+    """Take a reading of every disk each hour, for the growth figures on the Storage tab."""
+    time.sleep(150)
+    while True:
+        try:
+            _record_disk_history()
+        except Exception as exc:
+            print(f'[disk-history] {exc}')
+        time.sleep(3600)
+
+
+@app.route('/epg-web/api/disk-growth')
+def api_disk_growth():
+    try:
+        _record_disk_history()              # the first look starts the history if the hourly loop has not yet
+    except Exception as exc:
+        print(f'[disk-history] {exc}')
+    try:
+        return jsonify({'ok': True, 'disks': _disk_growth(), 'periods': [name for name, _s in GROWTH_PERIODS]})
+    except sqlite3.Error as exc:
+        return jsonify({'ok': False, 'error': str(exc)}), 503
 
 @app.route('/epg-web/api/config', methods=['GET'])
 def api_get_config():
@@ -13397,6 +13501,11 @@ tr:hover td{background:#141414;}
     <div id="storage-tab-list"></div>
   </div>
   <div class="card" style="margin-top:12px;">
+    <h2 style="margin:0 0 6px;">📈 Growth</h2>
+    <p style="font-size:12px;color:#64748b;margin:0 0 12px;">Net change in used space (deleting files counts as shrinking). A reading is saved every hour, so longer periods fill in over time.</p>
+    <div id="storage-growth"></div>
+  </div>
+  <div class="card" style="margin-top:12px;">
     <h2 style="margin:0 0 14px;">⚠ Warning Thresholds</h2>
     <p style="font-size:13px;color:#64748b;margin:0 0 16px;">Set the % used at which the storage bar turns yellow or red.</p>
     <div style="display:flex;gap:24px;align-items:flex-end;flex-wrap:wrap;">
@@ -16382,7 +16491,44 @@ async function loadStorageBar() {
 
 function loadDiskUsage() { loadStorageTab(); }  // legacy alias
 
+function fmtGrowth(bytes) {
+  const sign = bytes > 0 ? '+' : bytes < 0 ? '−' : '';
+  const gb = Math.abs(bytes) / 1e9;
+  return sign + (gb >= 1000 ? (gb / 1000).toFixed(2) + ' TB' : gb >= 10 ? gb.toFixed(0) + ' GB' : gb.toFixed(1) + ' GB');
+}
+function growthCell(p) {
+  if (!p) return '<td style="padding:6px 10px;color:#475569;text-align:right;">–</td>';
+  const color = p.delta > 0 ? '#fbbf24' : p.delta < 0 ? '#86efac' : '#94a3b8';
+  return '<td style="padding:6px 10px;text-align:right;color:' + color + ';"'
+    + (p.partial ? ' title="Tracking only began ' + p.days + ' days ago, so this covers just those days"' : '') + '>'
+    + fmtGrowth(p.delta) + (p.partial ? '*' : '') + '</td>';
+}
+function fullInText(days) {
+  if (days == null) return 'not growing';
+  if (days < 60) return days + ' days';
+  if (days < 730) return Math.round(days / 30) + ' months';
+  return (days / 365).toFixed(1) + ' years';
+}
+async function loadStorageGrowth() {
+  const box = document.getElementById('storage-growth');
+  if (!box) return;
+  try {
+    const d = await (await fetch('/epg-web/api/disk-growth')).json();
+    if (!d.ok || !(d.disks || []).length) { box.innerHTML = '<div style="color:#64748b;font-size:13px;">Tracking has just started; growth appears after the first hour.</div>'; return; }
+    const head = ['Disk', 'Day', 'Week', 'Month', 'Year', 'Since tracking began', 'Full in'];
+    const th = head.map((h, i) => '<th style="padding:6px 10px;font-weight:600;color:#64748b;text-align:' + (i ? 'right' : 'left') + ';">' + h + '</th>').join('');
+    const rows = d.disks.map(x => '<tr style="border-top:1px solid #1e293b;"><td style="padding:6px 10px;color:#e2e8f0;">' + esc(x.label) + '</td>'
+      + growthCell(x.periods.day) + growthCell(x.periods.week) + growthCell(x.periods.month) + growthCell(x.periods.year)
+      + (x.lifetime ? growthCell(x.lifetime).replace('</td>', ' <span style="color:#64748b;">(' + x.lifetime.days + ' d)</span></td>') : growthCell(null))
+      + '<td style="padding:6px 10px;text-align:right;color:#94a3b8;">' + esc(fullInText(x.full_in_days)) + '</td></tr>').join('');
+    const first = Math.min.apply(null, d.disks.map(x => x.since));
+    box.innerHTML = '<table style="width:100%;border-collapse:collapse;font-size:13px;"><thead><tr>' + th + '</tr></thead><tbody>' + rows + '</tbody></table>'
+      + '<div style="font-size:11px;color:#64748b;margin-top:8px;">Tracking began ' + new Date(first * 1000).toLocaleDateString()
+      + '. * = covers only the days tracked so far. "Full in" projects the recent rate forward.</div>';
+  } catch (e) { box.innerHTML = '<div style="color:#64748b;font-size:13px;">Could not load the growth figures.</div>'; }
+}
 async function loadStorageTab() {
+  loadStorageGrowth();
   const el = document.getElementById('storage-tab-list');
   if (!el) return;
   el.innerHTML = '<div style="color:#64748b;font-size:13px;">Checking…</div>';
@@ -18951,6 +19097,7 @@ if __name__ == '__main__':
     threading.Thread(target=_daily_guide_loop, name='epg-daily-guide', daemon=True).start()
     threading.Thread(target=_auto_record_wanted_loop, name='epg-auto-wanted-loop', daemon=True).start()
     threading.Thread(target=_overlap_check_loop, name='epg-overlap-check', daemon=True).start()
+    threading.Thread(target=_disk_history_loop, name='epg-disk-history', daemon=True).start()
     print(f'\n  EPG Manager Web {VERSION}')
     print(  '  ──────────────────────')
     print(  '  Open: http://localhost:5001/epg-web\n')
