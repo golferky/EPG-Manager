@@ -7976,3 +7976,61 @@ class ChannelProviderSplitTests(unittest.TestCase):
         by_id = {c["id"]: c["provider_group"] for c in data["channels"]}
         self.assertEqual((by_id["b"], by_id["a"]), ("both", "none"))
         self.assertEqual(data["provider_counts"]["both"], 1)
+
+
+class DiskGrowthHistoryTests(unittest.TestCase):
+    DAY = 86400.0
+    GB = 1_000_000_000
+
+    def setUp(self):
+        import tempfile
+        self.db = os.path.join(tempfile.mkdtemp(), "g.db")
+
+    def _sample(self, now, used_gb, total_gb=1000, label="Disk A"):
+        disk = {"label": label, "used": used_gb * self.GB, "total": total_gb * self.GB}
+        return server._record_disk_history(now=now, results=[disk], db_path=self.db)
+
+    def test_a_reading_is_saved_once_an_hour_and_errors_are_skipped(self):
+        now = 1_000_000_000.0
+        self.assertEqual(self._sample(now, 100), 1)
+        self.assertEqual(self._sample(now + 600, 101), 0)               # ten minutes later: nothing new
+        self.assertEqual(self._sample(now + 4000, 101), 1)               # over the gap
+        self.assertEqual(server._record_disk_history(now=now + 9000, results=[{"label": "Bad", "error": "Not mounted"}],
+                                                     db_path=self.db), 0)
+
+    def test_growth_over_each_period_and_since_tracking_began(self):
+        now = 1_000_000_000.0
+        for days_ago, used in ((40, 100), (8, 130), (2, 150), (0.5, 158), (0, 160)):
+            self._sample(now - days_ago * self.DAY, used)
+        disk = server._disk_growth(now=now, db_path=self.db)[0]
+        p = disk["periods"]
+        self.assertEqual(p["day"]["delta"], 10 * self.GB)                 # from the last reading at or before 24 h ago (2 days ago: 150 -> 160)
+        self.assertFalse(p["week"]["partial"])
+        self.assertEqual(p["week"]["delta"], 30 * self.GB)                # since the reading 8 days ago (130 -> 160)
+        self.assertEqual(p["month"]["delta"], 60 * self.GB)               # since 40 days ago (100 -> 160)
+        self.assertTrue(p["year"]["partial"])                             # only 40 days tracked
+        self.assertEqual(disk["lifetime"]["delta"], 60 * self.GB)
+        self.assertEqual(disk["lifetime"]["days"], 40.0)
+
+    def test_the_projection_uses_the_recent_rate(self):
+        now = 1_000_000_000.0
+        self._sample(now - 10 * self.DAY, 100)
+        self._sample(now, 200)                                              # 10 GB a day, 800 GB free: 80 days
+        self.assertEqual(server._disk_growth(now=now, db_path=self.db)[0]["full_in_days"], 80)
+
+    def test_a_disk_that_is_not_growing_has_no_projection_and_too_little_history_gives_none(self):
+        now = 1_000_000_000.0
+        self._sample(now - 5 * self.DAY, 200)
+        self._sample(now, 190)
+        self.assertIsNone(server._disk_growth(now=now, db_path=self.db)[0]["full_in_days"])
+        self._sample(now, 50, label="Fresh")
+        fresh = [d for d in server._disk_growth(now=now, db_path=self.db) if d["label"] == "Fresh"][0]
+        self.assertIsNone(fresh["periods"]["day"])
+        self.assertIsNone(fresh["lifetime"])
+
+    def test_the_endpoint_answers(self):
+        with mock.patch.object(server, "_guide_db_path", return_value=self.db), \
+             mock.patch.object(server, "_disk_results", return_value=[{"label": "X", "used": 5 * self.GB, "total": 10 * self.GB}]):
+            data = server.app.test_client().get("/epg-web/api/disk-growth").get_json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["disks"][0]["label"], "X")
