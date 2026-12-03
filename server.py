@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261204d"
+VERSION = "v20261204e"
 
 app = Flask(__name__)
 
@@ -5373,7 +5373,7 @@ def api_tmdb_episodes():
     return jsonify(data)
 
 
-def _tmdb_series_catalog(title):
+def _tmdb_episode_list(title):
     """[(season, number, name)] of every episode of a series from TMDb (specials excluded), or (None, why).  Cached 24 h."""
     tmdb_key = load_config().get('tmdb_key', '')
     if not tmdb_key:
@@ -5429,7 +5429,7 @@ def _series_completeness(show, now=None, tv_root=None, catalog=None):
     now = time.time() if now is None else now
     tv_root = tv_root or _plex_tv_path(load_config())
     if catalog is None:
-        catalog, why = _tmdb_series_catalog(show)
+        catalog, why = _tmdb_episode_list(show)
         if catalog is None:
             return {'show': show, 'error': why}
     if not os.path.isdir(tv_root):
