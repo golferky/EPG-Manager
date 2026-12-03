@@ -7941,3 +7941,38 @@ class GuideListingsEndpointTests(unittest.TestCase):
         self.assertTrue(server._same_channel_family("MGM+ Hits HD", "MGM+ HITS"))
         self.assertFalse(server._same_channel_family("MGM+ Hits HD", "MGM+ Drive-In"))
         self.assertFalse(server._same_channel_family("", "MGM+ HITS"))
+
+
+class ChannelProviderSplitTests(unittest.TestCase):
+    CHANNELS = [{"id": "a", "name": "Both Channel"}, {"id": "b", "name": "PS Channel"},
+                {"id": "c", "name": "EC Channel"}, {"id": "d", "name": "Nobody Channel"}]
+
+    def _annotate(self, ps, eagle):
+        channels = [dict(c) for c in self.CHANNELS]
+        with mock.patch.object(server, "get_ps_channel_ids", return_value=ps), \
+             mock.patch.object(server, "get_eaglecast_channel_ids", return_value=eagle):
+            counts = server._annotate_channel_providers(channels)
+        return channels, counts
+
+    def test_each_channel_lands_in_its_group_and_both_is_its_own_split(self):
+        channels, counts = self._annotate({"a", "b"}, {"a", "c"})
+        self.assertEqual([c["provider_group"] for c in channels], ["both", "primestreams", "eaglecast", "none"])
+        self.assertEqual(channels[0]["providers"], ["primestreams", "eaglecast"])
+        self.assertEqual(counts, {"both": 1, "primestreams": 1, "eaglecast": 1, "none": 1, "unknown": 0})
+
+    def test_an_unreadable_provider_map_gives_unknown_not_a_wrong_answer(self):
+        channels = [dict(c) for c in self.CHANNELS]
+        with mock.patch.object(server, "get_ps_channel_ids", side_effect=RuntimeError("db")):
+            counts = server._annotate_channel_providers(channels)
+        self.assertEqual({c["provider_group"] for c in channels}, {"unknown"})
+        self.assertEqual(counts["unknown"], 4)
+
+    def test_the_channels_endpoint_carries_the_groups(self):
+        with mock.patch.dict(server._epg, {"channels": [dict(c) for c in self.CHANNELS]}), \
+             mock.patch.object(server, "db_rows", return_value=[]), \
+             mock.patch.object(server, "get_ps_channel_ids", return_value={"b"}), \
+             mock.patch.object(server, "get_eaglecast_channel_ids", return_value={"b"}):
+            data = server.app.test_client().get("/epg-web/api/channels").get_json()
+        by_id = {c["id"]: c["provider_group"] for c in data["channels"]}
+        self.assertEqual((by_id["b"], by_id["a"]), ("both", "none"))
+        self.assertEqual(data["provider_counts"]["both"], 1)

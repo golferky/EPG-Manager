@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261203b"
+VERSION = "v20261203c"
 
 app = Flask(__name__)
 
@@ -6177,7 +6177,37 @@ def api_channels():
                           'firestick_no': fav_fs.get(c['id'],'')})
     # Favorites first
     annotated.sort(key=lambda c: (not c['favorite'], c['name']))
-    return jsonify({'channels': annotated, 'total': len(annotated)})
+    counts = _annotate_channel_providers(annotated)
+    return jsonify({'channels': annotated, 'total': len(annotated), 'provider_counts': counts})
+
+
+def _annotate_channel_providers(channels):
+    """Add ``providers`` (['primestreams', 'eaglecast']) and ``provider_group`` to each channel, in place.
+
+    Group is ``both``, ``primestreams``, ``eaglecast`` or ``none`` (in the guide but neither provider carries it), from
+    the same maps recording uses (`get_ps_channel_ids`, `get_eaglecast_channel_ids`; each cached for minutes).  If a map
+    cannot be read the group is ``unknown`` rather than a wrong answer.  Returns the number of channels in each group.
+    """
+    counts = {'both': 0, 'primestreams': 0, 'eaglecast': 0, 'none': 0, 'unknown': 0}
+    try:
+        cfg = load_config()
+        ps_ids = get_ps_channel_ids(_guide_db_path(), cfg.get('db_path', '/Volumes/EPG/Movies.db'))
+        eagle_ids = get_eaglecast_channel_ids(_guide_db_path())
+        known = True
+    except Exception as exc:
+        print(f'[channels] provider maps unavailable: {exc}')
+        ps_ids, eagle_ids, known = set(), set(), False
+    for channel in channels:
+        providers = []
+        if channel['id'] in ps_ids:
+            providers.append('primestreams')
+        if channel['id'] in eagle_ids:
+            providers.append('eaglecast')
+        channel['providers'] = providers
+        group = ('both' if len(providers) == 2 else providers[0] if providers else 'none') if known else 'unknown'
+        channel['provider_group'] = group
+        counts[group] += 1
+    return counts
 
 @app.route('/epg-web/api/schedule', methods=['GET'])
 def api_get_schedule():
@@ -17268,14 +17298,40 @@ async function loadChannels() {
     const d = await (await fetch(`/epg-web/api/channels?q=${encodeURIComponent(q)}&fav=${fav}`)).json();
     if (d.error) { setEl('ch-status',d.error,'err'); return; }
     setEl('ch-status',`${d.total} channels`,'');
-    document.getElementById('ch-grid').innerHTML = d.channels.map((c,i) =>
-      `<div class="ch-card ${c.favorite?'ch-fav':''}">
+    const card = (c, i) => `<div class="ch-card ${c.favorite?'ch-fav':''}">
         <span class="ch-num">${c.firestick_no||i+1}</span>
         ${c.favorite?'<span style="color:#fcd34d;margin-right:4px;">★</span>':''}
         ${esc(c.nickname||c.name)}
-      </div>`
-    ).join('');
+      </div>`;
+    const groups = [
+      ['both', 'On both PrimeStreams and Eaglecast'],
+      ['primestreams', 'PrimeStreams only'],
+      ['eaglecast', 'Eaglecast only'],
+      ['none', 'In the guide, but neither provider carries them']
+    ];
+    if ((d.channels || []).some(c => c.provider_group === 'unknown')) {
+      document.getElementById('ch-grid').innerHTML = d.channels.map(card).join('');
+      return;
+    }
+    let closed = {};
+    try { closed = JSON.parse(localStorage.getItem('epg_ch_closed') || '{"none":true}'); } catch (e) { closed = {none: true}; }
+    document.getElementById('ch-grid').innerHTML = groups.map(g => {
+      const list = d.channels.filter(c => c.provider_group === g[0]);
+      if (!list.length) return '';
+      const shut = !!closed[g[0]];
+      return '<div style="grid-column:1/-1;margin:14px 0 6px;font-size:12px;font-weight:700;color:#94a3b8;text-transform:uppercase;letter-spacing:.05em;cursor:pointer;" onclick="toggleChannelGroup(' + "'" + g[0] + "'" + ')">'
+        + (shut ? '▸ ' : '▾ ') + esc(g[1]) + ' (' + list.length + ')</div>'
+        + (shut ? '' : list.map(card).join(''));
+    }).join('');
   } catch(e) { setEl('ch-status','Failed','err'); }
+}
+
+function toggleChannelGroup(key) {
+  let closed = {};
+  try { closed = JSON.parse(localStorage.getItem('epg_ch_closed') || '{"none":true}'); } catch (e) { closed = {none: true}; }
+  closed[key] = !closed[key];
+  localStorage.setItem('epg_ch_closed', JSON.stringify(closed));
+  loadChannels();
 }
 
 // ── 24/7 Channels ─────────────────────────────────────────────────────────────
