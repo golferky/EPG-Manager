@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261203e"
+VERSION = "v20261204a"
 
 app = Flask(__name__)
 
@@ -4353,6 +4353,97 @@ def api_agent_filler_status(capture_id):
         except sqlite3.Error:
             pass
     return jsonify({'ok': True, 'stop': bool(stop), 'until_ts': until})
+
+
+def _capture_counts(row):
+    """(new in Plex, already had or repeat, held) for one filler_captures row: from its episode list when it has one
+    (captures finished after dashboard v20261202b), else from the filed / held counts the older rows carry."""
+    listed = row.get('episode_list') or []
+    if listed:
+        new = sum(1 for e in listed if e.get('state') == 'filed')
+        already = sum(1 for e in listed if e.get('state') in ('already', 'repeat'))
+        held = sum(1 for e in listed if e.get('state') == 'held')
+        return new, already, held
+    return int(row.get('filed') or 0), 0, int(row.get('held') or 0)
+
+
+def _capture_report(days=30, show='', status='', now=None, db_path=None, limit=500):
+    """The 24/7 capture history for the Reports tab: every capture in the period (newest first) with its episode list,
+    totals, and totals per day and per week (in the dashboard's time zone).  ``days`` 0 means all history."""
+    now = time.time() if now is None else now
+    zone = ZoneInfo(load_config().get('timezone', 'America/New_York'))
+    where, args = [], []
+    if days:
+        where.append('start_ts >= ?')
+        args.append(now - int(days) * 86400)
+    if show:
+        where.append('show = ?')
+        args.append(show)
+    if status:
+        where.append('status = ?')
+        args.append(status)
+    sql = ('SELECT id, channel, show, start_ts, until_ts, status, seconds, drops, episodes, filed, held, note, '
+           'finished_ts, episode_list FROM filler_captures' + (' WHERE ' + ' AND '.join(where) if where else '')
+           + ' ORDER BY start_ts DESC LIMIT ?')
+    conn = sqlite3.connect(db_path or _guide_db_path(), timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        try:
+            rows = [dict(r) for r in conn.execute(sql, args + [int(limit)])]
+        except sqlite3.OperationalError:                 # a database without the episode_list column
+            rows = [dict(r) for r in conn.execute(sql.replace(', episode_list FROM', ' FROM'), args + [int(limit)])]
+        shows = [r[0] for r in conn.execute("SELECT DISTINCT show FROM filler_captures WHERE show IS NOT NULL AND show != '' ORDER BY show")]
+    finally:
+        conn.close()
+    totals = {'captures': 0, 'seconds': 0, 'episodes': 0, 'new': 0, 'already': 0, 'held': 0, 'done': 0, 'failed': 0, 'interrupted': 0}
+    per_day, per_week = {}, {}
+    for row in rows:
+        try:
+            row['episode_list'] = json.loads(row.get('episode_list') or '[]')
+        except (TypeError, ValueError):
+            row['episode_list'] = []
+        new, already, held = _capture_counts(row)
+        row['new'], row['already'], row['held_now'] = new, already, held
+        began = datetime.fromtimestamp(float(row['start_ts'] or 0), zone)
+        monday = (began - timedelta(days=began.weekday())).date().isoformat()
+        for bucket, key in ((per_day, began.date().isoformat()), (per_week, monday)):
+            b = bucket.setdefault(key, {'captures': 0, 'seconds': 0, 'episodes': 0, 'new': 0, 'already': 0, 'held': 0})
+            b['captures'] += 1
+            b['seconds'] += int(row.get('seconds') or 0)
+            b['episodes'] += int(row.get('episodes') or 0)
+            b['new'] += new
+            b['already'] += already
+            b['held'] += held
+        totals['captures'] += 1
+        totals['seconds'] += int(row.get('seconds') or 0)
+        totals['episodes'] += int(row.get('episodes') or 0)
+        totals['new'] += new
+        totals['already'] += already
+        totals['held'] += held
+        state = row.get('status') or ''
+        if state in ('done', 'too_short'):
+            totals['done'] += 1
+        elif state == 'interrupted':
+            totals['interrupted'] += 1
+        elif state == 'failed':
+            totals['failed'] += 1
+    return {'captures': rows, 'totals': totals, 'shows': shows,
+            'per_day': [dict(date=k, **v) for k, v in sorted(per_day.items(), reverse=True)],
+            'per_week': [dict(week_of=k, **v) for k, v in sorted(per_week.items(), reverse=True)]}
+
+
+@app.route('/epg-web/api/filler/history')
+def api_filler_history():
+    """``?days=30&show=&status=``: the 24/7 capture history, totals and per-day / per-week figures."""
+    try:
+        days = max(0, int(request.args.get('days', 30)))
+    except ValueError:
+        days = 30
+    try:
+        return jsonify(dict(ok=True, **_capture_report(days, str(request.args.get('show') or ''),
+                                                        str(request.args.get('status') or ''))))
+    except sqlite3.Error as exc:
+        return jsonify({'ok': False, 'error': str(exc)}), 503
 
 
 def _clean_episode_list(value):
@@ -13029,6 +13120,7 @@ tr:hover td{background:#141414;}
   <div class="tab" onclick="switchTab('conversions')">🔄 Conversions</div>
   <div class="tab" onclick="switchTab('storage')">💾 Storage</div>
   <div class="tab" onclick="switchTab('planner')">🗓 Planner</div>
+  <div class="tab" onclick="switchTab('reports')">📊 Reports</div>
 </nav>
 
 <!-- GUIDE -->
@@ -13552,6 +13644,31 @@ tr:hover td{background:#141414;}
 </div>
 
 <!-- STORAGE -->
+<div id="pane-reports" class="pane">
+  <div class="card">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
+      <h2 style="margin:0;">📊 24/7 capture history</h2>
+      <select id="rep-days" onchange="loadReports()" style="margin-left:auto;background:#1a1a1a;color:#e2e8f0;border:1px solid #2d2d2d;border-radius:6px;padding:4px 8px;">
+        <option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option><option value="90">Last 90 days</option><option value="0">All history</option>
+      </select>
+      <select id="rep-show" onchange="loadReports()" style="background:#1a1a1a;color:#e2e8f0;border:1px solid #2d2d2d;border-radius:6px;padding:4px 8px;"><option value="">All shows</option></select>
+      <select id="rep-status" onchange="loadReports()" style="background:#1a1a1a;color:#e2e8f0;border:1px solid #2d2d2d;border-radius:6px;padding:4px 8px;">
+        <option value="">Any outcome</option><option value="done">Finished</option><option value="interrupted">Cut off</option><option value="failed">Failed</option><option value="too_short">Too short</option>
+      </select>
+      <button class="btn btn-ghost btn-sm" onclick="loadReports()">Refresh</button>
+    </div>
+    <div id="rep-tiles" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;"></div>
+    <div style="display:flex;gap:18px;flex-wrap:wrap;">
+      <div style="flex:1;min-width:300px;"><div style="font-size:11px;font-weight:600;color:#64748b;text-transform:uppercase;margin-bottom:6px;">By day</div><div id="rep-days-table"></div></div>
+      <div style="flex:1;min-width:300px;"><div style="font-size:11px;font-weight:600;color:#64748b;text-transform:uppercase;margin-bottom:6px;">By week (week of Monday)</div><div id="rep-weeks-table"></div></div>
+    </div>
+  </div>
+  <div class="card" style="margin-top:12px;">
+    <h2 style="margin:0 0 10px;">Every capture</h2>
+    <div id="rep-list"></div>
+  </div>
+</div>
+
 <div id="pane-planner" class="pane">
   <div id="overlap-status" class="card" style="margin-bottom:12px;padding:10px 14px;font-size:13px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
     <span id="overlap-status-text" style="flex:1;min-width:260px;color:#94a3b8;">Checking for overlapping bookings…</span>
@@ -13749,7 +13866,7 @@ setInterval(loadStorageBar, 5 * 60 * 1000); // refresh every 5 min
 
 // ── Tabs ──────────────────────────────────────────────────────────────────────
 function switchTab(name) {
-  const names = ['guide','recommendations','channels','247','schedule','plex-series','health','conversions','storage','planner'];
+  const names = ['guide','recommendations','channels','247','schedule','plex-series','health','conversions','storage','planner','reports'];
   document.querySelectorAll('.tab').forEach((t,i) =>
     t.classList.toggle('active', names[i] === name));
   document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
@@ -13763,6 +13880,7 @@ function switchTab(name) {
   if (name === 'conversions') { loadTsFiles(); pollConversions(); }
   if (name === 'storage') loadStorageTab();
   if (name === 'planner') loadPlanner();
+  if (name === 'reports') loadReports();
 }
 
 // ── Settings ──────────────────────────────────────────────────────────────────
@@ -17634,6 +17752,43 @@ function fillerRender(d) {
         + (h.episodes ? ' · ' + h.episodes + ' episode(s): ' + (h.filed || 0) + ' in Plex, ' + (h.held || 0) + ' held' : '')
         + (h.note ? ' · ' + esc(h.note) : '') + '</div>' + fillerEpisodes(h.episode_list)).join('')
     : '';
+}
+function repHours(seconds) { return (seconds / 3600).toFixed(1) + ' h'; }
+function repTile(label, value, color) {
+  return '<div style="background:#141414;border:1px solid #2d2d2d;border-radius:8px;padding:8px 14px;min-width:110px;"><div style="font-size:11px;color:#64748b;">' + esc(label)
+    + '</div><div style="font-size:20px;font-weight:700;color:' + (color || '#e2e8f0') + ';">' + esc(String(value)) + '</div></div>';
+}
+function repTable(rows, key, label) {
+  if (!rows.length) return '<div style="color:#64748b;font-size:13px;">Nothing in this period.</div>';
+  const cell = 'padding:4px 8px;text-align:right;';
+  return '<table style="width:100%;border-collapse:collapse;font-size:12px;"><thead><tr style="color:#64748b;"><th style="padding:4px 8px;text-align:left;">' + label
+    + '</th><th style="' + cell + '">Captures</th><th style="' + cell + '">Hours</th><th style="' + cell + '">New in Plex</th><th style="' + cell + '">Already had</th><th style="' + cell + '">Held</th></tr></thead><tbody>'
+    + rows.map(r => '<tr style="border-top:1px solid #1e293b;"><td style="padding:4px 8px;color:#e2e8f0;">' + esc(r[key]) + '</td><td style="' + cell + '">' + r.captures
+      + '</td><td style="' + cell + '">' + repHours(r.seconds) + '</td><td style="' + cell + 'color:#86efac;">' + r.new + '</td><td style="' + cell + 'color:#94a3b8;">' + r.already
+      + '</td><td style="' + cell + 'color:' + (r.held ? '#fbbf24' : '#94a3b8') + ';">' + r.held + '</td></tr>').join('') + '</tbody></table>';
+}
+async function loadReports() {
+  const q = new URLSearchParams({days: document.getElementById('rep-days').value, show: document.getElementById('rep-show').value, status: document.getElementById('rep-status').value});
+  const list = document.getElementById('rep-list');
+  list.innerHTML = '<div style="color:#64748b;font-size:13px;">Loading…</div>';
+  try {
+    const d = await (await fetch('/epg-web/api/filler/history?' + q)).json();
+    if (!d.ok) { list.textContent = d.error || 'Could not load.'; return; }
+    const sel = document.getElementById('rep-show'), keep = sel.value;
+    sel.innerHTML = '<option value="">All shows</option>' + (d.shows || []).map(x => '<option value="' + esc(x) + '"' + (x === keep ? ' selected' : '') + '>' + esc(x) + '</option>').join('');
+    const t = d.totals;
+    document.getElementById('rep-tiles').innerHTML = repTile('Captures', t.captures) + repTile('Hours captured', repHours(t.seconds)) + repTile('Episodes cut', t.episodes)
+      + repTile('New in Plex', t.new, '#86efac') + repTile('Already had', t.already) + repTile('Held', t.held, t.held ? '#fbbf24' : '#94a3b8')
+      + repTile('Cut off / failed', t.interrupted + t.failed, (t.interrupted + t.failed) ? '#f87171' : '#94a3b8');
+    document.getElementById('rep-days-table').innerHTML = repTable(d.per_day, 'date', 'Day');
+    document.getElementById('rep-weeks-table').innerHTML = repTable(d.per_week, 'week_of', 'Week of');
+    list.innerHTML = d.captures.length ? d.captures.map(h => '<div style="padding:6px 0;border-top:1px solid #1e293b;font-size:12px;color:#94a3b8;"><b style="color:#e2e8f0;">'
+      + esc(fillerWhen(h.start_ts)) + '</b> · ' + esc(h.show || h.channel || '') + ' · ' + esc(h.status || '')
+      + (h.seconds ? ' · ' + Math.round(h.seconds / 60) + ' min' : '') + (h.drops ? ' · ' + h.drops + ' drop(s)' : '')
+      + (h.episodes ? ' · ' + h.episodes + ' episode(s): ' + h.new + ' new, ' + h.already + ' already had, ' + h.held_now + ' held' : '')
+      + (h.note ? ' · ' + esc(h.note) : '') + fillerEpisodes(h.episode_list) + '</div>').join('')
+      : '<div style="color:#64748b;font-size:13px;">No captures match.</div>';
+  } catch (e) { list.textContent = 'Could not load the history.'; }
 }
 function fillerEpisodes(list) {
   if (!list || !list.length) return '';
