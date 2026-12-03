@@ -8136,6 +8136,13 @@ class CaptureReportTests(unittest.TestCase):
         self.assertEqual(self._report(status="failed")["totals"]["captures"], 1)
         self.assertEqual(self._report()["shows"], ["Andy Griffith", "Raymond"])
 
+    def test_every_capture_carries_the_day_and_week_the_tables_use(self):
+        self._add(0.1)
+        row = self._report()["captures"][0]
+        report = self._report()
+        self.assertEqual(row["date"], report["per_day"][0]["date"])
+        self.assertEqual(row["week_of"], report["per_week"][0]["week_of"])
+
     def test_per_day_and_per_week_buckets(self):
         self._add(0.1); self._add(0.2); self._add(1.5)
         report = self._report()
@@ -8162,3 +8169,98 @@ class CaptureReportTests(unittest.TestCase):
             data = server.app.test_client().get("/epg-web/api/filler/history?days=0").get_json()
         self.assertTrue(data["ok"])
         self.assertEqual(data["totals"]["captures"], 1)
+
+
+class ReportsTabClicksTests(unittest.TestCase):
+    """The Reports tab's own code, run in node: tiles filter the list, dates and weeks open their captures, the list folds."""
+
+    @classmethod
+    def setUpClass(cls):
+        import re as _re
+        html = server.app.test_client().get("/epg-web/").get_data(as_text=True)
+        script = max(_re.findall(r"<script[^>]*>(.*?)</script>", html, flags=_re.S), key=len)
+        a, b = script.index("function repHours"), script.index("async function loadReports")
+        f = script.index("function fillerEpisodes")
+        cls.code = script[a:b] + script[f:script.index("setInterval(function () {", f)]
+
+    def _run(self, steps):
+        import subprocess, textwrap
+        harness = textwrap.dedent("""
+            const store = {};
+            global.localStorage = {getItem: k => store[k] || null, setItem: (k, v) => { store[k] = v; }};
+            const els = {};
+            const el = id => els[id] || (els[id] = {id, innerHTML: '', textContent: '', style: {}});
+            global.document = {getElementById: id => el(id)};
+            global.esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+            global.fillerWhen = ts => 'T' + ts;
+            %s
+            _rep = {
+              totals: {captures: 3, seconds: 7200, episodes: 6, new: 2, already: 3, held: 1, interrupted: 1, failed: 0, done: 2},
+              per_day: [{date: '2026-12-03', captures: 2, seconds: 3600, new: 2, already: 0, held: 1}, {date: '2026-12-02', captures: 1, seconds: 3600, new: 0, already: 3, held: 0}],
+              per_week: [{week_of: '2026-11-30', captures: 3, seconds: 7200, new: 2, already: 3, held: 1}],
+              captures: [
+                {id: 3, start_ts: 3, date: '2026-12-03', week_of: '2026-11-30', status: 'done', seconds: 600, episodes: 3, new: 2, already: 0, held_now: 1, show: 'Raymond',
+                 episode_list: [{when: '01:00', code: 'S05E01', title: 'Italy', state: 'filed'}, {when: '01:22', code: 'S05E02', title: 'Pasta', state: 'filed'}, {when: '01:44', code: '', title: '', state: 'held'}]},
+                {id: 2, start_ts: 2, date: '2026-12-03', week_of: '2026-11-30', status: 'interrupted', seconds: 100, episodes: 0, new: 0, already: 0, held_now: 0, show: 'Raymond', episode_list: []},
+                {id: 1, start_ts: 1, date: '2026-12-02', week_of: '2026-11-30', status: 'done', seconds: 3000, episodes: 3, new: 0, already: 3, held_now: 0, show: 'Raymond',
+                 episode_list: [{when: '20:00', code: 'S04E17', title: 'Hackidu', state: 'already'}]}
+              ]};
+            const list = () => el('rep-list').innerHTML, days = () => el('rep-days-table').innerHTML;
+            const count = (text, part) => text.split(part).length - 1;
+            %s
+            console.log('ok');
+        """) % (self.code, steps)
+        out = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.stdout.strip(), "ok", out.stderr)
+
+    def test_everything_shows_at_first_and_the_tiles_are_all_there(self):
+        self._run("""
+            repRender();
+            if (count(list(), 'Raymond') !== 3) throw new Error('all three captures expected');
+            if (count(el('rep-tiles').innerHTML, 'repSelectTile') !== 7) throw new Error('seven clickable tiles');
+        """)
+
+    def test_a_tile_lists_just_its_captures_and_only_its_episodes_and_clicking_again_clears_it(self):
+        self._run("""
+            repRender();
+            repSelectTile('new');
+            if (count(list(), 'Raymond') !== 1) throw new Error('only the capture that added episodes');
+            if (list().indexOf('Italy') < 0 || list().indexOf('not identified yet') >= 0) throw new Error('only the new episodes are shown');
+            repSelectTile('held');
+            if (list().indexOf('not identified yet') < 0 || list().indexOf('Italy') >= 0) throw new Error('only the held episode');
+            repSelectTile('bad');
+            if (count(list(), 'Raymond') !== 1 || list().indexOf('interrupted') < 0) throw new Error('the cut off capture');
+            repSelectTile('bad');
+            if (count(list(), 'Raymond') !== 3) throw new Error('clearing shows everything');
+            if (el('rep-filter-note').style.display !== 'none') throw new Error('note not hidden');
+        """)
+
+    def test_the_hours_tile_sorts_longest_first(self):
+        self._run("""
+            repRender();
+            repSelectTile('hours');
+            if (list().indexOf('T1') > list().indexOf('T3')) throw new Error('longest capture (id 1, 3000 s) should come first');
+        """)
+
+    def test_a_date_opens_its_captures_under_its_own_row_and_closes_again(self):
+        self._run("""
+            repRender();
+            if (count(days(), 'Raymond') !== 0) throw new Error('closed at first');
+            repToggleOpen('d2026-12-03');
+            if (count(days(), 'Raymond') !== 2) throw new Error('both captures of that day');
+            repToggleOpen('d2026-12-03');
+            if (count(days(), 'Raymond') !== 0) throw new Error('closed again');
+            repToggleOpen('w2026-11-30');
+            if (count(el('rep-weeks-table').innerHTML, 'Raymond') !== 3) throw new Error('the week opens all three');
+        """)
+
+    def test_the_capture_list_folds_and_remembers_it(self):
+        self._run("""
+            repRender();
+            repToggleList();
+            if (list() !== '') throw new Error('list not hidden');
+            if (el('rep-list-head').textContent.indexOf('▸') !== 0) throw new Error('arrow');
+            if (store.epg_rep_list_closed !== '1') throw new Error('not remembered');
+            repSelectTile('new');
+            if (list() === '') throw new Error('picking a tile reopens the list');
+        """)

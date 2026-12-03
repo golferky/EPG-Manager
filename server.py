@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261204a"
+VERSION = "v20261204b"
 
 app = Flask(__name__)
 
@@ -4406,6 +4406,7 @@ def _capture_report(days=30, show='', status='', now=None, db_path=None, limit=5
         row['new'], row['already'], row['held_now'] = new, already, held
         began = datetime.fromtimestamp(float(row['start_ts'] or 0), zone)
         monday = (began - timedelta(days=began.weekday())).date().isoformat()
+        row['date'], row['week_of'] = began.date().isoformat(), monday      # the same buckets the day / week tables use
         for bucket, key in ((per_day, began.date().isoformat()), (per_week, monday)):
             b = bucket.setdefault(key, {'captures': 0, 'seconds': 0, 'episodes': 0, 'new': 0, 'already': 0, 'held': 0})
             b['captures'] += 1
@@ -13664,7 +13665,8 @@ tr:hover td{background:#141414;}
     </div>
   </div>
   <div class="card" style="margin-top:12px;">
-    <h2 style="margin:0 0 10px;">Every capture</h2>
+    <h2 id="rep-list-head" onclick="repToggleList()" style="margin:0 0 10px;cursor:pointer;">▾ Every capture</h2>
+    <div id="rep-filter-note" style="display:none;font-size:12px;color:#fbbf24;margin-bottom:8px;"></div>
     <div id="rep-list"></div>
   </div>
 </div>
@@ -17754,18 +17756,80 @@ function fillerRender(d) {
     : '';
 }
 function repHours(seconds) { return (seconds / 3600).toFixed(1) + ' h'; }
-function repTile(label, value, color) {
-  return '<div style="background:#141414;border:1px solid #2d2d2d;border-radius:8px;padding:8px 14px;min-width:110px;"><div style="font-size:11px;color:#64748b;">' + esc(label)
-    + '</div><div style="font-size:20px;font-weight:700;color:' + (color || '#e2e8f0') + ';">' + esc(String(value)) + '</div></div>';
+// Reports tab: the summary tiles, days and weeks are clickable.  A tile filters the list below; a date or week opens its captures
+// under its own row.  All of it works on the data already loaded, so clicking never asks the server again.
+let _rep = null, _repTile = '', _repOpen = {}, _repListClosed = localStorage.getItem('epg_rep_list_closed') === '1';
+const REP_TILES = [
+  ['captures', 'Captures', ''], ['hours', 'Hours captured', ''], ['episodes', 'Episodes cut', ''],
+  ['new', 'New in Plex', '#86efac'], ['already', 'Already had', ''], ['held', 'Held', '#fbbf24'], ['bad', 'Cut off / failed', '#f87171']
+];
+const REP_TILE_NOTES = {
+  captures: 'Every capture', hours: 'Every capture, longest first', episodes: 'Captures that produced episodes',
+  new: 'Captures that added new episodes to Plex (only those episodes shown)', already: 'Captures that found episodes Plex already had (only those shown)',
+  held: 'Captures with episodes still held for a look (only those shown)', bad: 'Captures that were cut off or failed'
+};
+function repTileMatch(key, h) {
+  if (key === 'episodes') return (h.episodes || 0) > 0;
+  if (key === 'new') return (h.new || 0) > 0;
+  if (key === 'already') return (h.already || 0) > 0;
+  if (key === 'held') return (h.held_now || 0) > 0;
+  if (key === 'bad') return h.status === 'interrupted' || h.status === 'failed';
+  return true;
 }
-function repTable(rows, key, label) {
+function repTileStates(key) {
+  return key === 'new' ? ['filed'] : key === 'already' ? ['already', 'repeat'] : key === 'held' ? ['held'] : null;
+}
+function repTileValue(key, t) {
+  if (key === 'hours') return repHours(t.seconds);
+  if (key === 'bad') return t.interrupted + t.failed;
+  return t[key];
+}
+function repSelectTile(key) { _repTile = (_repTile === key) ? '' : key; _repListClosed = false; localStorage.setItem('epg_rep_list_closed', ''); repRender(); }
+function repToggleList() { _repListClosed = !_repListClosed; localStorage.setItem('epg_rep_list_closed', _repListClosed ? '1' : ''); repRender(); }
+function repToggleOpen(key) { _repOpen[key] = !_repOpen[key]; repRender(); }
+function repCaptureLine(h, states) {
+  const list = states ? (h.episode_list || []).filter(e => states.indexOf(e.state) >= 0) : h.episode_list;
+  return '<div style="padding:6px 0;border-top:1px solid #1e293b;font-size:12px;color:#94a3b8;"><b style="color:#e2e8f0;">'
+    + esc(fillerWhen(h.start_ts)) + '</b> · ' + esc(h.show || h.channel || '') + ' · ' + esc(h.status || '')
+    + (h.seconds ? ' · ' + Math.round(h.seconds / 60) + ' min' : '') + (h.drops ? ' · ' + h.drops + ' drop(s)' : '')
+    + (h.episodes ? ' · ' + h.episodes + ' episode(s): ' + h.new + ' new, ' + h.already + ' already had, ' + h.held_now + ' held' : '')
+    + (h.note ? ' · ' + esc(h.note) : '') + fillerEpisodes(list) + '</div>';
+}
+function repTable(rows, key, label, prefix) {
   if (!rows.length) return '<div style="color:#64748b;font-size:13px;">Nothing in this period.</div>';
   const cell = 'padding:4px 8px;text-align:right;';
   return '<table style="width:100%;border-collapse:collapse;font-size:12px;"><thead><tr style="color:#64748b;"><th style="padding:4px 8px;text-align:left;">' + label
     + '</th><th style="' + cell + '">Captures</th><th style="' + cell + '">Hours</th><th style="' + cell + '">New in Plex</th><th style="' + cell + '">Already had</th><th style="' + cell + '">Held</th></tr></thead><tbody>'
-    + rows.map(r => '<tr style="border-top:1px solid #1e293b;"><td style="padding:4px 8px;color:#e2e8f0;">' + esc(r[key]) + '</td><td style="' + cell + '">' + r.captures
-      + '</td><td style="' + cell + '">' + repHours(r.seconds) + '</td><td style="' + cell + 'color:#86efac;">' + r.new + '</td><td style="' + cell + 'color:#94a3b8;">' + r.already
-      + '</td><td style="' + cell + 'color:' + (r.held ? '#fbbf24' : '#94a3b8') + ';">' + r.held + '</td></tr>').join('') + '</tbody></table>';
+    + rows.map(r => {
+      const id = prefix + r[key], open = !!_repOpen[id];
+      const inside = _rep.captures.filter(h => (prefix === 'd' ? h.date : h.week_of) === r[key]);
+      return '<tr style="border-top:1px solid #1e293b;"><td style="padding:4px 8px;"><a style="color:#93c5fd;cursor:pointer;" onclick="repToggleOpen(' + "'" + esc(id) + "'" + ')">'
+        + (open ? '▾ ' : '▸ ') + esc(r[key]) + '</a></td><td style="' + cell + '">' + r.captures
+        + '</td><td style="' + cell + '">' + repHours(r.seconds) + '</td><td style="' + cell + 'color:#86efac;">' + r.new + '</td><td style="' + cell + 'color:#94a3b8;">' + r.already
+        + '</td><td style="' + cell + 'color:' + (r.held ? '#fbbf24' : '#94a3b8') + ';">' + r.held + '</td></tr>'
+        + (open ? '<tr><td colspan="6" style="padding:0 8px 8px 22px;">' + (inside.map(h => repCaptureLine(h, null)).join('') || '<div style="color:#64748b;">Nothing.</div>') + '</td></tr>' : '');
+    }).join('') + '</tbody></table>';
+}
+function repRender() {
+  if (!_rep) return;
+  const t = _rep.totals;
+  document.getElementById('rep-tiles').innerHTML = REP_TILES.map(x => {
+    const on = _repTile === x[0], color = x[2] && repTileValue(x[0], t) ? x[2] : (x[0] === 'bad' && (t.interrupted + t.failed) ? x[2] : '');
+    return '<div onclick="repSelectTile(' + "'" + x[0] + "'" + ')" title="Click to list just these" style="cursor:pointer;background:' + (on ? '#1e293b' : '#141414') + ';border:1px solid '
+      + (on ? '#60a5fa' : '#2d2d2d') + ';border-radius:8px;padding:8px 14px;min-width:110px;"><div style="font-size:11px;color:#64748b;">' + esc(x[1])
+      + '</div><div style="font-size:20px;font-weight:700;color:' + (color || '#e2e8f0') + ';">' + esc(String(repTileValue(x[0], t))) + '</div></div>';
+  }).join('');
+  document.getElementById('rep-days-table').innerHTML = repTable(_rep.per_day, 'date', 'Day', 'd');
+  document.getElementById('rep-weeks-table').innerHTML = repTable(_rep.per_week, 'week_of', 'Week of', 'w');
+  document.getElementById('rep-list-head').textContent = (_repListClosed ? '▸ ' : '▾ ') + 'Every capture';
+  const note = document.getElementById('rep-filter-note'), list = document.getElementById('rep-list');
+  note.style.display = _repTile ? '' : 'none';
+  if (_repTile) note.innerHTML = 'Showing: ' + esc(REP_TILE_NOTES[_repTile]) + ' · <a style="color:#93c5fd;cursor:pointer;" onclick="repSelectTile(' + "'" + _repTile + "'" + ')">show everything</a>';
+  if (_repListClosed) { list.innerHTML = ''; return; }
+  let rows = _rep.captures.filter(h => repTileMatch(_repTile, h));
+  if (_repTile === 'hours') rows = rows.slice().sort((a, b) => (b.seconds || 0) - (a.seconds || 0));
+  const states = repTileStates(_repTile);
+  list.innerHTML = rows.length ? rows.map(h => repCaptureLine(h, states)).join('') : '<div style="color:#64748b;font-size:13px;">No captures match.</div>';
 }
 async function loadReports() {
   const q = new URLSearchParams({days: document.getElementById('rep-days').value, show: document.getElementById('rep-show').value, status: document.getElementById('rep-status').value});
@@ -17776,18 +17840,8 @@ async function loadReports() {
     if (!d.ok) { list.textContent = d.error || 'Could not load.'; return; }
     const sel = document.getElementById('rep-show'), keep = sel.value;
     sel.innerHTML = '<option value="">All shows</option>' + (d.shows || []).map(x => '<option value="' + esc(x) + '"' + (x === keep ? ' selected' : '') + '>' + esc(x) + '</option>').join('');
-    const t = d.totals;
-    document.getElementById('rep-tiles').innerHTML = repTile('Captures', t.captures) + repTile('Hours captured', repHours(t.seconds)) + repTile('Episodes cut', t.episodes)
-      + repTile('New in Plex', t.new, '#86efac') + repTile('Already had', t.already) + repTile('Held', t.held, t.held ? '#fbbf24' : '#94a3b8')
-      + repTile('Cut off / failed', t.interrupted + t.failed, (t.interrupted + t.failed) ? '#f87171' : '#94a3b8');
-    document.getElementById('rep-days-table').innerHTML = repTable(d.per_day, 'date', 'Day');
-    document.getElementById('rep-weeks-table').innerHTML = repTable(d.per_week, 'week_of', 'Week of');
-    list.innerHTML = d.captures.length ? d.captures.map(h => '<div style="padding:6px 0;border-top:1px solid #1e293b;font-size:12px;color:#94a3b8;"><b style="color:#e2e8f0;">'
-      + esc(fillerWhen(h.start_ts)) + '</b> · ' + esc(h.show || h.channel || '') + ' · ' + esc(h.status || '')
-      + (h.seconds ? ' · ' + Math.round(h.seconds / 60) + ' min' : '') + (h.drops ? ' · ' + h.drops + ' drop(s)' : '')
-      + (h.episodes ? ' · ' + h.episodes + ' episode(s): ' + h.new + ' new, ' + h.already + ' already had, ' + h.held_now + ' held' : '')
-      + (h.note ? ' · ' + esc(h.note) : '') + fillerEpisodes(h.episode_list) + '</div>').join('')
-      : '<div style="color:#64748b;font-size:13px;">No captures match.</div>';
+    _rep = d;
+    repRender();
   } catch (e) { list.textContent = 'Could not load the history.'; }
 }
 function fillerEpisodes(list) {
