@@ -8034,3 +8034,54 @@ class DiskGrowthHistoryTests(unittest.TestCase):
             data = server.app.test_client().get("/epg-web/api/disk-growth").get_json()
         self.assertTrue(data["ok"])
         self.assertEqual(data["disks"][0]["label"], "X")
+
+
+class ProviderConnectionsTests(unittest.TestCase):
+    def setUp(self):
+        server._provider_connections_cache.update({"at": 0.0, "data": None})
+
+    def _now(self, counts, ps_on=True, ec_on=True, holders=None):
+        with mock.patch.object(server, "load_config", return_value={"epg_url": "http://ps.invalid", "epg_user": "u", "epg_pass": "p"}), \
+             mock.patch.object(server, "_primestreams_enabled", return_value=ps_on), \
+             mock.patch.object(server, "_eaglecast_enabled", return_value=ec_on), \
+             mock.patch.object(server, "_load_eaglecast_test_config",
+                               return_value={"server_url": "http://ec.invalid", "username": "u", "password": "p"}), \
+             mock.patch.object(server, "_xtream_connection_counts", side_effect=lambda base, *a, **k: counts[base]), \
+             mock.patch.object(server, "_connection_holders", return_value=holders or {"primestreams": [], "eaglecast": []}):
+            return server._provider_connections_now()
+
+    def test_counts_and_holders_per_provider(self):
+        out = self._now({"http://ps.invalid": (0, 1), "http://ec.invalid": (1, 1)},
+                        holders={"primestreams": [], "eaglecast": ['recording "Urban Cowboy"']})
+        self.assertEqual((out["primestreams"]["in_use"], out["primestreams"]["max"]), (0, 1))
+        self.assertEqual(out["eaglecast"]["holders"], ['recording "Urban Cowboy"'])
+        self.assertTrue(out["eaglecast"]["ok"])
+
+    def test_a_panel_that_does_not_answer_or_a_provider_that_is_off_is_not_reported_as_zero(self):
+        out = self._now({"http://ps.invalid": None, "http://ec.invalid": (0, 1)}, ec_on=False)
+        self.assertFalse(out["primestreams"]["ok"])
+        self.assertEqual(out["eaglecast"]["why"], "switched off")
+
+    def test_nothing_in_the_answer_carries_an_address_or_login(self):
+        out = self._now({"http://ps.invalid": (0, 1), "http://ec.invalid": (0, 1)})
+        text = json.dumps(out)
+        for secret in ("ps.invalid", "ec.invalid", "password"):
+            self.assertNotIn(secret, text)
+
+    def test_the_endpoint_caches_for_a_short_time(self):
+        calls = []
+        def fake():
+            calls.append(1)
+            return {"primestreams": {"ok": True, "in_use": 0, "max": 1, "holders": []}}
+        with mock.patch.object(server, "_provider_connections_now", side_effect=fake):
+            client = server.app.test_client()
+            client.get("/epg-web/api/provider-connections")
+            client.get("/epg-web/api/provider-connections")
+            self.assertEqual(len(calls), 1)
+            client.get("/epg-web/api/provider-connections?fresh=1")
+            self.assertEqual(len(calls), 2)
+
+    def test_the_holders_are_what_the_dashboard_knows(self):
+        with mock.patch.object(server, "_relays_active", return_value=True):
+            holders = server._connection_holders()
+        self.assertIn("someone watching (live Play)", holders["primestreams"])
