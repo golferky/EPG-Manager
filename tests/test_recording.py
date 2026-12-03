@@ -8085,3 +8085,80 @@ class ProviderConnectionsTests(unittest.TestCase):
         with mock.patch.object(server, "_relays_active", return_value=True):
             holders = server._connection_holders()
         self.assertIn("someone watching (live Play)", holders["primestreams"])
+
+
+class CaptureReportTests(unittest.TestCase):
+    DAY = 86400.0
+
+    def setUp(self):
+        import tempfile
+        self.db = os.path.join(tempfile.mkdtemp(), "g.db")
+        conn = sqlite3.connect(self.db)
+        conn.execute("""CREATE TABLE filler_captures (id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id TEXT, channel TEXT,
+            stream_id TEXT, show TEXT, start_ts REAL, until_ts REAL, status TEXT, seconds INTEGER, drops INTEGER,
+            episodes INTEGER, filed INTEGER, held INTEGER, file TEXT, note TEXT, finished_ts REAL, episode_list TEXT)""")
+        conn.commit(); conn.close()
+        self.now = 1_000_000_000.0
+
+    def _add(self, days_ago, status="done", seconds=3600, episodes=2, filed=1, held=1, show="Raymond", listing=None):
+        conn = sqlite3.connect(self.db)
+        conn.execute("INSERT INTO filler_captures (channel, show, start_ts, until_ts, status, seconds, drops, episodes, filed, held, note, episode_list) "
+                     "VALUES ('C',?,?,?,?,?,0,?,?,?,'',?)",
+                     (show, self.now - days_ago * self.DAY, self.now - days_ago * self.DAY + seconds, status, seconds,
+                      episodes, filed, held, json.dumps(listing) if listing is not None else None))
+        conn.commit(); conn.close()
+
+    def _report(self, **kw):
+        with mock.patch.object(server, "load_config", return_value={"timezone": "UTC"}):
+            return server._capture_report(now=self.now, db_path=self.db, **kw)
+
+    def test_counts_come_from_the_episode_list_when_there_is_one_else_from_the_old_counts(self):
+        listing = [{"state": "filed"}, {"state": "already"}, {"state": "repeat"}, {"state": "held"}]
+        self._add(1, episodes=4, listing=listing)
+        self._add(2, episodes=2, filed=2, held=0)             # an older row, no list
+        rows = {r["id"]: r for r in self._report()["captures"]}
+        self.assertEqual((rows[1]["new"], rows[1]["already"], rows[1]["held_now"]), (1, 2, 1))
+        self.assertEqual((rows[2]["new"], rows[2]["already"], rows[2]["held_now"]), (2, 0, 0))
+
+    def test_totals_and_the_period_filter(self):
+        self._add(1); self._add(3); self._add(40, seconds=7200)
+        self._add(2, status="interrupted", seconds=100, episodes=0, filed=0, held=0)
+        self._add(2, status="failed", seconds=60, episodes=0, filed=0, held=0)
+        report = self._report(days=30)
+        t = report["totals"]
+        self.assertEqual((t["captures"], t["done"], t["interrupted"], t["failed"]), (4, 2, 1, 1))
+        self.assertEqual(t["seconds"], 3600 + 3600 + 100 + 60)
+        self.assertEqual(self._report(days=0)["totals"]["captures"], 5)           # all history includes the 40-day-old one
+
+    def test_show_and_status_filters_and_the_show_list(self):
+        self._add(1, show="Raymond"); self._add(1, show="Andy Griffith"); self._add(1, show="Raymond", status="failed")
+        self.assertEqual(self._report(show="Andy Griffith")["totals"]["captures"], 1)
+        self.assertEqual(self._report(status="failed")["totals"]["captures"], 1)
+        self.assertEqual(self._report()["shows"], ["Andy Griffith", "Raymond"])
+
+    def test_per_day_and_per_week_buckets(self):
+        self._add(0.1); self._add(0.2); self._add(1.5)
+        report = self._report()
+        self.assertEqual(sum(d["captures"] for d in report["per_day"]), 3)
+        self.assertEqual(report["per_day"][0]["captures"] + report["per_day"][1]["captures"], 3)
+        self.assertEqual(sum(w["captures"] for w in report["per_week"]), 3)
+        self.assertTrue(all("week_of" in w for w in report["per_week"]))
+
+    def test_a_database_without_the_episode_list_column_still_reports(self):
+        conn = sqlite3.connect(self.db)
+        conn.execute("ALTER TABLE filler_captures RENAME TO old")
+        conn.execute("""CREATE TABLE filler_captures (id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id TEXT, channel TEXT,
+            stream_id TEXT, show TEXT, start_ts REAL, until_ts REAL, status TEXT, seconds INTEGER, drops INTEGER,
+            episodes INTEGER, filed INTEGER, held INTEGER, file TEXT, note TEXT, finished_ts REAL)""")
+        conn.execute("INSERT INTO filler_captures (channel, show, start_ts, until_ts, status, seconds, episodes, filed, held) "
+                     "VALUES ('C','Raymond',?,?,'done',3600,2,1,1)", (self.now - self.DAY, self.now))
+        conn.commit(); conn.close()
+        self.assertEqual(self._report()["totals"]["new"], 1)
+
+    def test_the_endpoint_answers(self):
+        self._add(1)
+        with mock.patch.object(server, "_guide_db_path", return_value=self.db), \
+             mock.patch.object(server, "load_config", return_value={"timezone": "UTC"}):
+            data = server.app.test_client().get("/epg-web/api/filler/history?days=0").get_json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["totals"]["captures"], 1)
