@@ -7878,6 +7878,62 @@ class FillerEpisodeListAndPlannerTests(unittest.TestCase):
         self.assertEqual(history[0]["episode_list"][0]["title"], "The Visit")
 
 
+class RecoveredCaptureReportTests(unittest.TestCase):
+    """A capture a restart cut short is cut and filed later; the recorder then tells the dashboard how it turned out."""
+
+    def setUp(self):
+        import tempfile
+        self.db = os.path.join(tempfile.mkdtemp(), "g.db")
+        conn = sqlite3.connect(self.db)
+        conn.execute("""CREATE TABLE filler_captures (id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id TEXT, channel TEXT,
+            stream_id TEXT, show TEXT, start_ts REAL, until_ts REAL, status TEXT, seconds INTEGER, drops INTEGER,
+            episodes INTEGER, filed INTEGER, held INTEGER, file TEXT, note TEXT, finished_ts REAL, episode_list TEXT)""")
+        for cid, start, status in ((1, 1795434240.7, "running"), (2, 1795500000.2, "interrupted"), (3, 1795600000.0, "done")):
+            conn.execute("INSERT INTO filler_captures (id, channel, show, start_ts, until_ts, status, episodes) "
+                         "VALUES (?, 'C', 'S', ?, ?, ?, 9)", (cid, start, start + 9000, status))
+        conn.commit(); conn.close()
+        for patcher in (mock.patch.object(server, "_guide_db_path", return_value=self.db),
+                        mock.patch.object(server, "_agent_authorized", return_value=True)):
+            patcher.start(); self.addCleanup(patcher.stop)
+        self.client = server.app.test_client()
+
+    def _row(self, cid):
+        conn = sqlite3.connect(self.db)
+        row = conn.execute("SELECT status, episodes, filed, held, note, episode_list FROM filler_captures WHERE id=?", (cid,)).fetchone()
+        conn.close()
+        return row
+
+    def _body(self, start):
+        return {"start_ts": start, "status": "done", "seconds": 8000, "episodes": 6, "filed": 2, "held": 0, "note": "2 already in Plex",
+                "episode_list": [{"when": "14:21", "code": "S06E17", "title": "The Skit", "state": "filed"}]}
+
+    def test_a_running_row_gets_the_real_result(self):
+        reply = self.client.post("/epg-web/api/agent/filler/recovered", json=self._body(1795434240)).get_json()
+        self.assertEqual((reply["matched"], reply["id"]), (True, 1))
+        status, episodes, filed, held, note, episode_list = self._row(1)
+        self.assertEqual((status, episodes, filed, held), ("done", 6, 2, 0))
+        self.assertTrue(note.startswith("recovered after a restart; "))
+        self.assertIn("The Skit", episode_list)
+
+    def test_a_row_already_marked_cut_off_is_corrected_too(self):
+        self.client.post("/epg-web/api/agent/filler/recovered", json=self._body(1795500000))
+        self.assertEqual(self._row(2)[:3], ("done", 6, 2))
+
+    def test_a_row_the_capture_finished_itself_is_never_overwritten(self):
+        reply = self.client.post("/epg-web/api/agent/filler/recovered", json=self._body(1795600000)).get_json()
+        self.assertFalse(reply["matched"])
+        self.assertEqual(self._row(3)[:2], ("done", 9))
+
+    def test_no_matching_row_and_a_missing_start_are_handled(self):
+        self.assertFalse(self.client.post("/epg-web/api/agent/filler/recovered", json=self._body(1700000000)).get_json()["matched"])
+        self.assertEqual(self.client.post("/epg-web/api/agent/filler/recovered", json={}).status_code, 400)
+
+    def test_the_normal_finish_report_still_works(self):
+        self.client.post("/epg-web/api/agent/filler/1/finish", json={"status": "done", "seconds": 60, "episodes": 1, "filed": 1, "held": 0})
+        self.assertEqual(self._row(1)[:3], ("done", 1, 1))
+        self.assertEqual(self._row(1)[4], "")
+
+
 class NotRecordedDoesNotCountAgainstAChannelTests(unittest.TestCase):
     def test_a_booking_we_chose_not_to_record_never_counts(self):
         resets = {}

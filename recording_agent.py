@@ -31,7 +31,7 @@ DEFAULT_RECORDING_TAIL_SECONDS = 45
 # Shown in the recorder's log when it connects.  Bump it with every change to the recorder,
 # the same way as the dashboard's VERSION: "v" + the date + a letter (a, b, c ...), the
 # letter starting again at "a" on a new day.
-AGENT_VERSION = "v20261204a"
+AGENT_VERSION = "v20261204b"
 TERMINAL_STATES = {
     'done', 'done_ts', 'cancelled', 'failed', 'error',
     'skipped_existing_better', 'skipped_too_short',
@@ -139,6 +139,11 @@ class AgentAPI:
     def filler_finish(self, capture_id, report):
         return self._request('POST', f'/epg-web/api/agent/filler/{capture_id}/finish',
                              dict(report, agent_id=self.agent_id))
+
+    def filler_recovered(self, start_ts, report):
+        """Tell the dashboard how a capture that a restart cut short turned out once the recorder had cut and filed it."""
+        return self._request('POST', '/epg-web/api/agent/filler/recovered',
+                             dict(report, start_ts=start_ts, agent_id=self.agent_id))
 
     def note_stream_info(self, job_id, probe):
         """Remember what the incoming stream looks like, so every heartbeat can report it."""
