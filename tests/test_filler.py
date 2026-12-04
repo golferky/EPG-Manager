@@ -332,6 +332,42 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(filler.recover_leftovers(self.cfg, mock.Mock(), self.channels, log=lambda *a: None), 0)
         cut.assert_not_called()                   # not processed twice
 
+    def test_a_recovered_capture_reports_its_result_to_the_dashboard(self):
+        raw = self._capture("Everybody_Loves_Raymond_1795434240.ts", 120, 3600)
+        api = mock.Mock()
+        def ident(cfg, files, info, log=print):
+            info["episode_list"] = [{"when": "14:21", "code": "S06E17", "title": "The Skit", "state": "filed"}]
+            return (1, 0, ["note"])
+        with mock.patch.object(filler, "repair", side_effect=lambda cfg, p, run=None: p), \
+             mock.patch.object(filler, "cut_episodes", return_value=["e1"]), \
+             mock.patch.object(filler, "identify_and_file", side_effect=ident):
+            filler.recover_leftovers(self.cfg, api, self.channels, log=lambda *a: None)
+        api.filler_recovered.assert_called_once()
+        start, report = api.filler_recovered.call_args[0]
+        self.assertEqual(start, 1795434240)
+        self.assertEqual((report["status"], report["episodes"], report["filed"], report["held"]), ("done", 1, 1, 0))
+        self.assertEqual(report["episode_list"][0]["code"], "S06E17")
+        self.assertGreaterEqual(report["seconds"], 0)
+        self.assertFalse(Path(str(raw) + filler.REPORT_SUFFIX).exists())      # the dashboard took it
+
+    def test_a_report_the_dashboard_could_not_take_is_kept_and_sent_on_a_later_pass(self):
+        raw = self._capture("Everybody_Loves_Raymond_1795434240.ts", 120, 3600)
+        api = mock.Mock()
+        api.filler_recovered.side_effect = OSError("connection refused")
+        with mock.patch.object(filler, "repair", side_effect=lambda cfg, p, run=None: p), \
+             mock.patch.object(filler, "cut_episodes", return_value=["e1"]), \
+             mock.patch.object(filler, "identify_and_file", return_value=(1, 0, [])):
+            self.assertEqual(filler.recover_leftovers(self.cfg, api, self.channels, log=lambda *a: None), 1)
+        report_file = Path(str(raw) + filler.REPORT_SUFFIX)
+        self.assertTrue(report_file.exists())                                  # kept for later
+        api.filler_recovered.side_effect = None
+        api.filler_recovered.reset_mock()
+        with mock.patch.object(filler, "cut_episodes") as cut:
+            filler.recover_leftovers(self.cfg, api, self.channels, log=lambda *a: None)
+        cut.assert_not_called()                                                # the capture is not cut again
+        api.filler_recovered.assert_called_once()
+        self.assertFalse(report_file.exists())
+
     def test_a_tiny_capture_or_one_for_an_unchosen_channel_is_marked_and_left_alone(self):
         small = self._capture("Everybody_Loves_Raymond_1795434089.ts", 13, 3600)
         other = self._capture("Some_Other_Show_1795434300.ts", 200, 3600)

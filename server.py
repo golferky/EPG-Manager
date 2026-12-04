@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261204f"
+VERSION = "v20261204g"
 
 app = Flask(__name__)
 
@@ -4470,16 +4470,13 @@ def _clean_episode_list(value):
     return cleaned
 
 
-@app.route('/epg-web/api/agent/filler/<int:capture_id>/finish', methods=['POST'])
-def api_agent_filler_finish(capture_id):
-    """The recorder reports how a capture ended."""
-    if not _agent_authorized():
-        return _agent_auth_failure()
-    body = request.json or {}
+def _store_filler_finish(capture_id, body, note_prefix=''):
+    """Write how a capture ended into its history row (and free the capture slot if it still holds this one)."""
     conn = sqlite3.connect(_guide_db_path(), timeout=10)
+    note = (note_prefix + str(body.get('note') or ''))[:300]
     values = (str(body.get('status') or 'done')[:20], int(body.get('seconds') or 0), int(body.get('drops') or 0),
               int(body.get('episodes') or 0), int(body.get('filed') or 0), int(body.get('held') or 0),
-              str(body.get('file') or '')[:300], str(body.get('note') or '')[:300], time.time())
+              str(body.get('file') or '')[:300], note, time.time())
     try:
         conn.execute("UPDATE filler_captures SET status=?, seconds=?, drops=?, episodes=?, filed=?, held=?, file=?, "
                      "note=?, finished_ts=?, episode_list=? WHERE id=?",
@@ -4492,7 +4489,39 @@ def api_agent_filler_finish(capture_id):
     with _filler_lock:
         if _filler_state['id'] == capture_id:
             _filler_state.update({'id': None, 'stop': False, 'max_until': 0.0})
+
+
+@app.route('/epg-web/api/agent/filler/<int:capture_id>/finish', methods=['POST'])
+def api_agent_filler_finish(capture_id):
+    """The recorder reports how a capture ended."""
+    if not _agent_authorized():
+        return _agent_auth_failure()
+    _store_filler_finish(capture_id, request.json or {})
     return jsonify({'ok': True})
+
+
+@app.route('/epg-web/api/agent/filler/recovered', methods=['POST'])
+def api_agent_filler_recovered():
+    """The recorder cut and filed a capture a restart (or an outage) had cut short: record the result in its history row.
+
+    The raw file is named after the capture's start time, so the row is found by that time (within two seconds).  Only a
+    row still marked running or interrupted is touched; one the capture itself finished is left exactly as it is.
+    """
+    if not _agent_authorized():
+        return _agent_auth_failure()
+    body = request.json or {}
+    try:
+        started = float(body.get('start_ts'))
+    except (TypeError, ValueError):
+        return jsonify({'ok': False, 'error': 'start_ts is needed'}), 400
+    conn = sqlite3.connect(_guide_db_path(), timeout=10)
+    row = conn.execute("SELECT id FROM filler_captures WHERE ABS(start_ts - ?) < 2 AND status IN ('running','interrupted') "
+                       "ORDER BY id DESC LIMIT 1", (started,)).fetchone()
+    conn.close()
+    if not row:
+        return jsonify({'ok': True, 'matched': False})
+    _store_filler_finish(row[0], body, note_prefix='recovered after a restart; ')
+    return jsonify({'ok': True, 'matched': True, 'id': row[0]})
 
 
 def _filler_yield_for_viewer():

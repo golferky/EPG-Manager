@@ -544,6 +544,7 @@ def prune_old_captures(cfg, keep_days, now=time.time):
 
 
 PROCESSED_SUFFIX = '.processed'
+REPORT_SUFFIX = '.report.json'                 # a recovered capture's result, kept until the dashboard has it
 SETTLE_SECONDS = 600            # a capture file not written to for this long is finished (or was cut off)
 RECOVER_MIN_BYTES = 90 * 1000 * 1000       # about 20 minutes of a 24/7 channel
 
@@ -571,6 +572,33 @@ def leftover_captures(cfg, now=time.time):
     return found
 
 
+def send_recovery_reports(cfg, api, log=print):
+    """Hand the dashboard the result of every recovered capture it has not yet been told about.  A report is removed once
+    the dashboard has taken it; if the dashboard is unreachable it stays and goes again on the next pass."""
+    sent = 0
+    for report_file in sorted(captures_dir(cfg).glob('*' + REPORT_SUFFIX)):
+        try:
+            data = json.loads(report_file.read_text())
+            start_ts, report = data['start_ts'], data['report']
+        except (OSError, ValueError, KeyError, TypeError):
+            try:
+                report_file.unlink()                    # unreadable: nothing to send, and it must not block the rest
+            except OSError:
+                pass
+            continue
+        try:
+            api.filler_recovered(start_ts, report)
+        except Exception as exc:                        # the dashboard is not reachable: keep the file, try again later
+            log('[filler] could not report the recovered capture to the dashboard yet: %s' % exc)
+            break
+        try:
+            report_file.unlink()
+        except OSError:
+            pass
+        sent += 1
+    return sent
+
+
 def recover_leftovers(cfg, api, channels, log=print, now=time.time):
     """Process captures a restart cut off: repair, cut, identify and file them like a finished capture.
 
@@ -585,6 +613,7 @@ def recover_leftovers(cfg, api, channels, log=print, now=time.time):
         entry = by_slug.get(slug)
         try:
             size = path.stat().st_size
+            written_until = path.stat().st_mtime        # the last write: when the capture really stopped
         except OSError:
             continue
         if entry is None or size < RECOVER_MIN_BYTES:
@@ -605,8 +634,19 @@ def recover_leftovers(cfg, api, channels, log=print, now=time.time):
             marker.write_text('processed: %d episode(s), %d filed, %d held %s' % (len(files), filed, held, '; '.join(notes)))
             log('[filler] recovered %s: %d episode(s), %d in Plex, %d held' % (path.name, len(files), filed, held))
             done += 1
+            # The dashboard's history row was left "running" or "cut off": give it the real result.  The report is kept in a
+            # file until the dashboard has taken it, so an outage right now does not lose it.
+            report_file = Path(str(path) + REPORT_SUFFIX)
+            try:
+                report_file.write_text(json.dumps({'start_ts': started, 'report': {
+                    'status': 'done', 'seconds': max(0, int(written_until - started)), 'drops': 0,
+                    'episodes': len(files), 'filed': filed, 'held': held, 'file': str(clean),
+                    'note': '; '.join(notes), 'episode_list': info.get('episode_list') or []}}))
+            except OSError as exc:
+                log('[filler] could not keep the report of %s: %s' % (path.name, exc))
         except Exception as exc:
             log('[filler] could not recover %s: %s' % (path.name, exc))
+    send_recovery_reports(cfg, api, log=log)        # this pass's results, and any an earlier outage left behind
     return done
 
 
