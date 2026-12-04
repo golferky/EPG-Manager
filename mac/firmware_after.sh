@@ -47,7 +47,8 @@ if a and a.get("seconds_ago", 999) < 90:
 fi
 
 echo "== Checking on the QNAP ($QNAP) - it may ask for the password"
-ssh "$QNAP" "QDIR='$QDIR' sh -s" <<'REMOTE'
+# The checks run on the QNAP; their PASS/FAIL lines are captured so a FAIL there counts in the total below.
+qnap_out="$(ssh "$QNAP" "QDIR='$QDIR' sh -s" <<'REMOTE'
 cd "$QDIR" || { echo "FAIL  cannot open $QDIR"; exit 0; }
 B="$(ls -dt backup_prefirmware_* 2>/dev/null | head -1)"
 if [ -z "$B" ]; then
@@ -75,10 +76,38 @@ else
 fi
 [ -e /share/EPG-Manager ] && echo "PASS  shortcut /share/EPG-Manager exists" \
   || echo "WARN  shortcut /share/EPG-Manager is missing (scripts use the real path, so this is harmless)"
+# The boot hook's own trace (written by /etc/config/autorun.sh): was it written after the last reboot?
+if [ -f /etc/config/epg_boot.log ]; then
+  m="$(stat -c %Y /etc/config/epg_boot.log 2>/dev/null)"
+  if [ -n "$up" ] && [ -n "$m" ] && [ "$m" -ge $((now - up - 60)) ]; then
+    echo "PASS  /etc/config/epg_boot.log was written after the last reboot (QTS ran autorun.sh)"
+  else
+    echo "FAIL  /etc/config/epg_boot.log is older than the last reboot - QTS did not run autorun.sh"
+  fi
+  echo "--- last lines of /etc/config/epg_boot.log ---"
+  tail -3 /etc/config/epg_boot.log
+else
+  echo "FAIL  no /etc/config/epg_boot.log - QTS has never run the new autorun.sh"
+fi
+# The dashboard should run as GaryAdmin (Flask is installed for that account only).
+if ps | grep '[E]PG-Manager/server.py' | grep -q GaryAdmi; then
+  echo "PASS  the dashboard runs as GaryAdmin"
+elif ps | grep -q '[E]PG-Manager/server.py'; then
+  echo "WARN  the dashboard is running as another account (files it creates may not be writable by GaryAdmin)"
+else
+  echo "FAIL  the dashboard process is not running on the QNAP"
+fi
 echo "--- last lines of epg_server.log ---"
 tail -8 epg_server.log 2>/dev/null || echo "(no log)"
 REMOTE
-[ $? -eq 0 ] || fail "could not run the checks on the QNAP over ssh"
+)"
+qnap_rc=$?
+printf '%s\n' "$qnap_out"
+if [ $qnap_rc -ne 0 ] && [ -z "$qnap_out" ]; then fail "could not run the checks on the QNAP over ssh"
+else
+  qnap_fails="$(printf '%s\n' "$qnap_out" | grep -c '^FAIL')"
+  fails=$((fails + qnap_fails))
+fi
 
 echo "== Checking the Plex share on this Mac"
 if [ -d "/Volumes/Plex/TV Shows" ] && ls "/Volumes/Plex/TV Shows" >/dev/null 2>&1; then
