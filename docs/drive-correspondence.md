@@ -17,3 +17,6 @@ Kept so the owner can ask "what did they say?" later. Summaries are from the con
 - The Dec 5 claim email as sent, and GoHardDrive's Dec 6 reply (RMA terms)
 - The eBay order confirmation
 - Order emails for the slot 3 and 4 drives (purchase date, seller, warranty)
+
+## Slot 3 (Pool 2) read from QTS on Dec 6 2026
+- Seagate IronWolf Pro 14 TB `ST14000NT001-3LW101`, Good, 0 abnormal sectors, 44 C, power on 332 days 17 hours (in service since about Jan 8 2026). Order email not found yet; serial still to read.
