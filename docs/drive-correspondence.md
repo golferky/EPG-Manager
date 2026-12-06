@@ -25,4 +25,4 @@ Kept so the owner can ask "what did they say?" later. Summaries are from the con
 - Seagate IronWolf Pro 14 TB `ST14000NT001-3LW101`, serial K3S05WKP, firmware EN01, Good, 42 C. Same model as slot 3, probably bought together. Power-on days and order email still to find.
 
 ## Where slots 3 and 4 were bought
-- Confirmed Dec 6 2026 from Amazon Your Orders: ordered Dec 30 2025, "Seagate IronWolf Pro, 14 TB, Enterprise NAS Internal HDD - CMR 3.5 Inch, SATA 6 Gb/s, 7,200 RPM, 256 MB Cache (ST14000NT001)", quantity 2 (slots 3 and 4). Amazon order # 114-3493433-8710668. Still to add: seller and price (View order details).
+- Confirmed Dec 6 2026 from Amazon Your Orders: ordered Dec 30 2025, "Seagate IronWolf Pro, 14 TB, Enterprise NAS Internal HDD - CMR 3.5 Inch, SATA 6 Gb/s, 7,200 RPM, 256 MB Cache (ST14000NT001)", quantity 2 (slots 3 and 4). Amazon order # 114-3493433-8710668. Sold by WEDNET LLC (third-party seller, supplied by "Other"), $299.99 each, subtotal $599.98, tax $36.00, total $635.98, free shipping. Return window closed Feb 4 2026. Warranty to confirm by serial at Seagate because of the third-party seller.
