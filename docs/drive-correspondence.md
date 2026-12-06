@@ -1,0 +1,19 @@
+# Drive orders and warranty emails
+
+Kept so the owner can ask "what did they say?" later. Summaries are from the conversation; paste an email into the chat and Claude adds its wording here (home address, phone, card digits and label links removed).
+
+## GoHardDrive order 83648 (WD HC530 x2)
+- Jul 20 2026: ordered two WD Ultrastar DC HC530 `WUH721414ALE601`, "Refurbished - Grade B - 5 Year Warranty", $309.99 each. Delivered Jul 27 2026.
+
+## Warranty claim, slot 2 drive (serial QGHAX4AT)
+- Dec 5 2026: claim emailed to contact@goharddrive.com, cc CS@goharddrive.com: SMART Warning, 104 then 171 abnormal sectors, failed rapid test.
+- Dec 6 2026: GoHardDrive approved an RMA (ticket G1228308) with a prepaid USPS return label paid by them. No advance replacement: the replacement ships after they receive the defective drive. Keep the label email; the label carries the owner's address.
+
+## Replacement bought, eBay order 06-15535-72733
+- Dec 6 2026 7:23 AM: Seagate Exos X14 `ST14000NM0408`, 14 TB, "Excellent - Refurbished", "5 Year Warranty from Reseller", seller GoHardDrive (eBay store). $316.99 + $19.02 tax = $336.01, free shipping, Apple Pay. USPS Ground Advantage, arrives Dec 10 to 14. Free returns, eBay Money Back Guarantee.
+
+## To add (ask the owner to paste)
+- GoHardDrive order 83648 confirmation and shipping emails
+- The Dec 5 claim email as sent, and GoHardDrive's Dec 6 reply (RMA terms)
+- The eBay order confirmation
+- Order emails for the slot 3 and 4 drives (purchase date, seller, warranty)
