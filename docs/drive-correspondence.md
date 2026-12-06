@@ -20,3 +20,6 @@ Kept so the owner can ask "what did they say?" later. Summaries are from the con
 
 ## Slot 3 (Pool 2) read from QTS on Dec 6 2026
 - Seagate IronWolf Pro 14 TB `ST14000NT001-3LW101`, Good, 0 abnormal sectors, 44 C, power on 332 days 17 hours (in service since about Jan 8 2026). Serial ZR909QTN, firmware EN01. Order email not found yet.
+
+## Slot 4 (Pool 2) read from QTS on Dec 6 2026
+- Seagate IronWolf Pro 14 TB `ST14000NT001-3LW101`, serial K3S05WKP, firmware EN01, Good, 42 C. Same model as slot 3, probably bought together. Power-on days and order email still to find.
