@@ -23,3 +23,6 @@ Kept so the owner can ask "what did they say?" later. Summaries are from the con
 
 ## Slot 4 (Pool 2) read from QTS on Dec 6 2026
 - Seagate IronWolf Pro 14 TB `ST14000NT001-3LW101`, serial K3S05WKP, firmware EN01, Good, 42 C. Same model as slot 3, probably bought together. Power-on days and order email still to find.
+
+## Where slots 3 and 4 were bought
+- Owner's guess (Dec 6 2026): Amazon. Unconfirmed. Look in Amazon Your Orders (search IronWolf, around Dec 2025 to Jan 2026) and Seagate's warranty check by serial.
