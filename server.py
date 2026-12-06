@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261204g"
+VERSION = "v20261206a"
 
 app = Flask(__name__)
 
@@ -2816,8 +2816,15 @@ def _stream_url_unchecked(channel_id, preferred_provider=None):
     url = f"{cfg['epg_url'].rstrip('/')}/live/{cfg['epg_user']}/{cfg['epg_pass']}/{sid}.ts"
     return url, None, debug
 
+# The recorder starts 5 s early and keeps recording about 45 s past a booking's end, so a booking still holds its
+# connection that long after its scheduled stop.  Two bookings that touch end to start on a one-connection provider
+# therefore clash (Austin Powers, Dec 5: Goldmember began 45 s late and lost its opening).  Bookings count as
+# overlapping when the gap between them is under this.
+CONNECTION_HANDOVER_SECONDS = 60
+
+
 def _eaglecast_overlap(start_ts, stop_ts, exclude_rec_id=''):
-    """Return one active/queued Eaglecast booking that overlaps this window."""
+    """Return one active/queued Eaglecast booking that overlaps this window (allowing for the recorder's tail)."""
     active = ('queued', 'scheduled', 'agent_claimed', 'preflight', 'waiting',
               'recording', 'converting', 'awaiting_transfer', 'transferring')
     try:
@@ -2830,7 +2837,8 @@ def _eaglecast_overlap(start_ts, stop_ts, exclude_rec_id=''):
                                 AND status IN ({}) AND start_ts < ? AND stop_ts > ?
                                 AND rec_id != ? ORDER BY start_ts LIMIT 1'''.format(
                                     ','.join('?' * len(active))),
-                           list(active) + [stop_ts, start_ts, exclude_rec_id]).fetchone()
+                           list(active) + [float(stop_ts) + CONNECTION_HANDOVER_SECONDS,
+                                           float(start_ts) - CONNECTION_HANDOVER_SECONDS, exclude_rec_id]).fetchone()
         conn.close()
         return row
     except Exception:
@@ -2852,11 +2860,13 @@ def _primestreams_conflict(start_ts, stop_ts, exclude_rec_id='', extra=()):
                               WHERE COALESCE(stream_provider,'primestreams')='primestreams'
                                 AND status IN ({}) AND start_ts < ? AND stop_ts > ?
                                 AND rec_id != ? ORDER BY start_ts'''.format(','.join('?' * len(active))),
-                            list(active) + [stop_ts, start_ts, exclude_rec_id]).fetchall()
+                            list(active) + [float(stop_ts) + CONNECTION_HANDOVER_SECONDS,
+                                            float(start_ts) - CONNECTION_HANDOVER_SECONDS, exclude_rec_id]).fetchall()
         conn.close()
     except Exception:
         return None
-    extras = [w for w in extra if float(w[0]) < float(stop_ts) and float(w[1]) > float(start_ts)]
+    pad = CONNECTION_HANDOVER_SECONDS
+    extras = [w for w in extra if float(w[0]) < float(stop_ts) + pad and float(w[1]) > float(start_ts) - pad]
     if len(rows) + len(extras) >= limit:
         return rows[0] if rows else ('another booking moved in the same batch', '', extras[0][0], extras[0][1])
     return None

@@ -1110,6 +1110,17 @@ class MoveToPrimeStreamsKeepsTheOneConnectionTests(unittest.TestCase):
         self.assertEqual([e["id"] for e in data["can_move"]], ["film"])
         self.assertEqual([e["id"] for e in data["cannot_move"]], ["ep"])
 
+    def test_back_to_back_bookings_clash_because_of_the_recorders_tail(self):
+        """Austin Powers, Dec 5: a film ending at 19:20 and one starting at 19:20 on one connection both lost footage."""
+        with tempfile.TemporaryDirectory() as temp:
+            db = self._db(temp, [])
+            with mock.patch.object(server, "_guide_db_path", return_value=db), \
+                 mock.patch.object(server, "_primestreams_max_connections", return_value=1):
+                self.assertIsNotNone(server._primestreams_conflict(1000, 2000, extra=[(0, 1000)]))
+                self.assertIsNotNone(server._primestreams_conflict(1000, 2000, extra=[(2000, 3000)]))
+                self.assertIsNone(server._primestreams_conflict(1000, 2000, extra=[(0, 900)]))
+                self.assertIsNone(server._primestreams_conflict(1000, 2000, extra=[(2100, 3000)]))
+
     def test_the_conflict_check_counts_windows_given_to_it_as_extra(self):
         with tempfile.TemporaryDirectory() as temp:
             db = self._db(temp, [])
@@ -5942,7 +5953,8 @@ class PrimeStreamsBookingRulesTests(unittest.TestCase):
         with mock.patch.object(server, "_guide_db_path", return_value=db):
             self._health("ok", max_connections=1)
             self.assertEqual(server._primestreams_conflict(2000.0, 4000.0)[0], "Held")
-            self.assertIsNone(server._primestreams_conflict(3000.0, 4000.0))
+            self.assertIsNotNone(server._primestreams_conflict(3000.0, 4000.0))   # touching: the tail still holds it
+            self.assertIsNone(server._primestreams_conflict(3100.0, 4000.0))
             self.assertIsNone(server._primestreams_conflict(2000.0, 4000.0, exclude_rec_id="a"))
             self._health("ok", max_connections=2)
             self.assertIsNone(server._primestreams_conflict(2000.0, 4000.0))

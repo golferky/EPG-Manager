@@ -8,6 +8,7 @@ Read this first. It records how the owner's machines are set up and how changes 
 - **MacBook** (192.168.1.189): browser only.
 - The QNAP has **no git, no sqlite3, no python3 on PATH**. Use `/share/CACHEDEV1_DATA/.qpkg/Python3/opt/python3/bin/python3.12` for Python. Read the guide DB there with `sqlite3.connect('file:/share/EPG/guide.db?mode=ro', uri=True)`.
 - **Never copy guide.db to the Mac** and never query it over the SMB share from the Mac (it fails to open). Keep it on the QNAP.
+- **SSH key**: the Mac mini logs in to the QNAP with `~/.ssh/id_ed25519_qnap` (no password) when the command is typed at the Mac prompt. In a window already logged in on the NAS (`[GaryAdmin@GarysNas ~]$`) an `ssh GaryAdmin@192.168.1.176 ...` connects the NAS to itself and asks for the password; run the commands without the `ssh` there. `sudo` always asks for the NAS password.
 
 ## Deploying a dashboard change (server.py)
 1. Open a PR and merge it only when the user says so ("open the pull request", "merge it"; "open the pull request then merge it" means both). Before merging, merge `origin/main` into the branch. Squash merges leave version-line conflicts; keep the branch's newer `VERSION`.
