@@ -8468,7 +8468,7 @@ class SeriesCompletenessCardTests(unittest.TestCase):
         import re as _re, subprocess, textwrap
         html = server.app.test_client().get("/epg-web/").get_data(as_text=True)
         script = max(_re.findall(r"<script[^>]*>(.*?)</script>", html, flags=_re.S), key=len)
-        a = script.index("function seriesCompletenessHtml")
+        a = script.index("function seriesClosedList")
         code = script[a:script.index("async function loadSeriesCompleteness", a)]
         harness = textwrap.dedent("""
             global.esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;');
@@ -8483,6 +8483,35 @@ class SeriesCompletenessCardTests(unittest.TestCase):
             if (html.indexOf('3 of 3 ✓') < 0) throw new Error('a complete season is ticked');
             if (html.indexOf('No TMDb key') < 0) throw new Error('an error is shown');
             if (seriesCompletenessHtml([]).indexOf('No 24/7 show') < 0) throw new Error('empty message');
+            console.log('ok');
+        """) % code
+        out = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.stdout.strip(), "ok", out.stderr)
+
+    def test_a_show_folds_shut_and_open_and_is_remembered(self):
+        import re as _re, subprocess, textwrap
+        html = server.app.test_client().get("/epg-web/").get_data(as_text=True)
+        script = max(_re.findall(r"<script[^>]*>(.*?)</script>", html, flags=_re.S), key=len)
+        a = script.index("function seriesClosedList")
+        code = script[a:script.index("async function loadSeriesCompleteness", a)]
+        harness = textwrap.dedent("""
+            global.esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+            const store = {};
+            global.localStorage = {getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; }};
+            %s
+            const body = {style: {display: ''}};
+            const arrow = {textContent: '▾'};
+            const head = {parentNode: {querySelector: () => body}, getAttribute: () => 'Raymond',
+                          querySelector: () => arrow};
+            toggleSeriesShow(head);
+            if (body.style.display !== 'none' || arrow.textContent !== '▸') throw new Error('should fold shut');
+            if (seriesClosedList().join() !== 'Raymond') throw new Error('should be remembered');
+            const show = {show: 'Raymond', total: 1, have: 0, missing: 1, percent: 0, recent_week: 0, not_in_catalog: [],
+                          seasons: [{season: 1, total: 1, have: 0, missing: [{number: 1, name: 'P'}]}]};
+            if (seriesCompletenessHtml([show]).indexOf('class="series-body" style="display:none;"') < 0) throw new Error('should start shut');
+            toggleSeriesShow(head);
+            if (body.style.display !== '' || seriesClosedList().length !== 0) throw new Error('should open again');
+            if (seriesCompletenessHtml([show]).indexOf('display:none;') >= 0) throw new Error('should start open');
             console.log('ok');
         """) % code
         out = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)

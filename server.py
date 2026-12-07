@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261207a"
+VERSION = "v20261207b"
 
 app = Flask(__name__)
 
@@ -17932,6 +17932,21 @@ function fillerRender(d) {
         + (h.note ? ' · ' + esc(h.note) : '') + '</div>' + fillerEpisodes(h.episode_list)).join('')
     : '';
 }
+// Which shows on the Series completeness card are folded shut (by show name), remembered in the browser.
+function seriesClosedList() {
+  try { return JSON.parse(localStorage.getItem('epg_series_closed') || '[]'); } catch (e) { return []; }
+}
+function toggleSeriesShow(head) {
+  const body = head.parentNode.querySelector('.series-body');
+  if (!body) return;
+  const name = head.getAttribute('data-show');
+  const shut = body.style.display !== 'none';
+  body.style.display = shut ? 'none' : '';
+  head.querySelector('.series-arrow').textContent = shut ? '▸' : '▾';
+  const list = seriesClosedList().filter(n => n !== name);
+  if (shut) list.push(name);
+  try { localStorage.setItem('epg_series_closed', JSON.stringify(list)); } catch (e) { /* private browsing: it just will not be remembered */ }
+}
 function seriesCompletenessHtml(shows) {
   if (!shows || !shows.length) return '<div style="color:#64748b;font-size:13px;">No 24/7 show chosen yet.</div>';
   return shows.map(x => {
@@ -17943,13 +17958,15 @@ function seriesCompletenessHtml(shows) {
       return '<tr style="border-top:1px solid #1e293b;"><td style="padding:3px 8px;color:#e2e8f0;">Season ' + s.season + '</td><td style="padding:3px 8px;text-align:right;color:'
         + (full ? '#86efac' : '#94a3b8') + ';">' + s.have + ' of ' + s.total + (full ? ' ✓' : '') + '</td><td style="padding:3px 8px;">' + (miss ? 'missing ' + miss : '') + '</td></tr>';
     }).join('');
-    return '<div style="padding:10px 0;border-top:1px solid #1e293b;"><div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;"><b style="color:#e2e8f0;font-size:14px;">'
+    const closed = seriesClosedList().indexOf(x.show) >= 0;
+    return '<div style="padding:10px 0;border-top:1px solid #1e293b;"><div class="series-head" data-show="' + esc(x.show) + '" onclick="toggleSeriesShow(this)" title="Click to open or close" style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;cursor:pointer;"><span class="series-arrow" style="color:#64748b;">' + (closed ? '▸' : '▾') + '</span><b style="color:#e2e8f0;font-size:14px;">'
       + esc(x.show) + '</b><span style="color:' + color + ';font-weight:700;">' + x.have + ' of ' + x.total + ' episodes in Plex (' + x.percent + '%)</span>'
       + '<span style="color:#94a3b8;font-size:12px;">' + (done ? 'complete' : x.missing + ' missing') + (x.recent_week ? ' · +' + x.recent_week + ' this week' : '') + '</span></div>'
       + '<div style="height:6px;background:#1e293b;border-radius:3px;overflow:hidden;margin:6px 0 8px;"><div style="height:100%;width:' + x.percent + '%;background:' + color + ';"></div></div>'
+      + '<div class="series-body"' + (closed ? ' style="display:none;"' : '') + '>'
       + '<table style="width:100%;border-collapse:collapse;font-size:12px;"><tbody>' + seasons + '</tbody></table>'
       + (x.not_in_catalog && x.not_in_catalog.length ? '<div style="font-size:11px;color:#64748b;margin-top:4px;">' + x.not_in_catalog.length + ' file(s) in Plex are not in the episode list (a special, or a different numbering).</div>' : '')
-      + '</div>';
+      + '</div></div>';
   }).join('');
 }
 async function loadSeriesCompleteness() {
