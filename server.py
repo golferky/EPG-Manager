@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261207b"
+VERSION = "v20261207c"
 
 app = Flask(__name__)
 
@@ -15902,14 +15902,17 @@ function showTip(e, p) {
   tt.style.left    = Math.min(e.clientX + 12, window.innerWidth - 320) + 'px';
   tt.style.top     = Math.min(e.clientY + 12, window.innerHeight - 150) + 'px';
 
-  const key = _normTitle(p.title);
+  // A title can be several films (The Running Man: 1987 and 2025).  The cached lines are kept per film: by the
+  // guide's year when it gives one, else by the start of the description, never by the title alone.
+  const tipYear = /^[0-9]{4}$/.test(String(p.year || '')) ? String(p.year) : '';
+  const key = _normTitle(p.title) + '|' + (tipYear || String(p.desc || '').slice(0, 60));
 
   // IMDb info (all titles)
   if (_imdbCache[key] !== undefined) {
     if (_imdbCache[key]) { ttImdb.textContent = _imdbCache[key]; ttImdb.style.display = 'block'; }
   } else {
     _imdbCache[key] = '';
-    fetch(`/epg-web/api/prog-info?title=${encodeURIComponent(p.title)}&desc=${encodeURIComponent(p.desc||'')}&duration=${encodeURIComponent(Math.max(0, (p.stop_ts||0) - (p.start_ts||0)))}&start_ts=${encodeURIComponent(p.start_ts||'')}&channel_id=${encodeURIComponent(p.channel_id||'')}`)
+    fetch(`/epg-web/api/prog-info?title=${encodeURIComponent(p.title)}&year=${encodeURIComponent(tipYear)}&desc=${encodeURIComponent(p.desc||'')}&duration=${encodeURIComponent(Math.max(0, (p.stop_ts||0) - (p.start_ts||0)))}&start_ts=${encodeURIComponent(p.start_ts||'')}&channel_id=${encodeURIComponent(p.channel_id||'')}`)
       .then(r => r.json()).then(info => {
         const parts = [];
         if (info.imdb_rating) parts.push(`★ ${info.imdb_rating}`);
@@ -15926,11 +15929,12 @@ function showTip(e, p) {
 
   // Plex file specs (Plex titles only)
   const plexKey = _plexNorm(p.title);
+  const plexTipKey = plexKey + (tipYear ? '|' + tipYear : '');       // Plex's 1987 copy is not the 2025 film's copy
   if (_plexTitles.has(plexKey)) {
-    if (_plexInfoCache[plexKey]) {
-      ttPlex.textContent = _plexInfoCache[plexKey]; ttPlex.style.display = 'block';
+    if (_plexInfoCache[plexTipKey]) {
+      ttPlex.textContent = _plexInfoCache[plexTipKey]; ttPlex.style.display = 'block';
     } else {
-      fetch(`/epg-web/api/plex/info?title=${encodeURIComponent(p.title)}`)
+      fetch(`/epg-web/api/plex/info?title=${encodeURIComponent(p.title)}&year=${encodeURIComponent(tipYear)}`)
         .then(r => r.json()).then(pi => {
           if (!pi.found) return;
           const parts = [];
@@ -15940,7 +15944,7 @@ function showTip(e, p) {
           if (pi.audio_codec) parts.push(pi.audio_codec + (pi.channels ? ` ${pi.channels}ch` : ''));
           if (pi.size)        parts.push(pi.size);
           const txt = parts.join(' · ');
-          _plexInfoCache[plexKey] = txt;
+          _plexInfoCache[plexTipKey] = txt;
           if (tt.style.display !== 'none' && txt) {
             ttPlex.textContent = txt; ttPlex.style.display = 'block';
           }

@@ -6534,6 +6534,16 @@ class MobileFriendlyPageTests(unittest.TestCase):
         self.assertLess(self.html.index("function showTip(e, p) {"),
                         self.html.index("const tt      = document.getElementById('tooltip');"))
 
+    def test_the_guide_tooltip_keeps_one_film_per_title_and_year(self):
+        """The Running Man (Dec 7): the 2025 airing's tooltip showed the 1987 film's rating, year and Plex size."""
+        a = self.html.index("function showTip(e, p) {")
+        tip = self.html[a:self.html.index("function hideTip()", a)]
+        self.assertIn("const key = _normTitle(p.title) + '|' + (tipYear ||", tip)       # not the title alone
+        self.assertIn("/epg-web/api/prog-info?title=${encodeURIComponent(p.title)}&year=${encodeURIComponent(tipYear)}", tip)
+        self.assertIn("/epg-web/api/plex/info?title=${encodeURIComponent(p.title)}&year=${encodeURIComponent(tipYear)}", tip)
+        self.assertIn("_plexInfoCache[plexTipKey]", tip)
+        self.assertNotIn("_plexInfoCache[plexKey]", tip)
+
     def test_the_programme_window_scrolls_and_the_page_has_small_screen_rules(self):
         self.assertIn("#prog-modal-overlay{overflow-y:auto;", self.html)
         self.assertIn("@media (max-width:820px)", self.html)
