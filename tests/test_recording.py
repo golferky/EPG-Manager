@@ -8440,6 +8440,22 @@ class SeriesCompletenessTests(unittest.TestCase):
         out = response.get_json()["shows"][0]
         self.assertEqual((out["have"], out["total"]), (1, 2))
 
+    def test_a_history_only_name_with_no_tmdb_series_is_left_out_of_the_list(self):
+        def fake(name):
+            return {"show": name, "error": 'TMDb has no series named "Shrek".'} if name == "Shrek" else {"show": name, "total": 1, "have": 1}
+        with mock.patch.object(server, "_filler_config", return_value={"filler_channels": [{"channel_id": "a", "show": "Columbo"}]}), \
+             mock.patch.object(server, "_completeness_shows", return_value=["Columbo", "Shrek"]), \
+             mock.patch.object(server, "_series_completeness", side_effect=fake):
+            data = server.app.test_client().get("/epg-web/api/series-completeness").get_json()
+        self.assertEqual([x["show"] for x in data["shows"]], ["Columbo"])
+
+    def test_a_chosen_24_7_show_with_no_tmdb_match_is_still_listed_with_its_error(self):
+        with mock.patch.object(server, "_filler_config", return_value={"filler_channels": [{"channel_id": "a", "show": "Odd Show"}]}), \
+             mock.patch.object(server, "_completeness_shows", return_value=["Odd Show"]), \
+             mock.patch.object(server, "_series_completeness", return_value={"show": "Odd Show", "error": 'TMDb has no series named "Odd Show".'}):
+            data = server.app.test_client().get("/epg-web/api/series-completeness").get_json()
+        self.assertEqual([x["show"] for x in data["shows"]], ["Odd Show"])
+
     def test_the_endpoint_answers_for_one_show(self):
         with mock.patch.object(server, "_series_completeness", return_value={"show": "X", "total": 1, "have": 1}):
             data = server.app.test_client().get("/epg-web/api/series-completeness?show=X").get_json()

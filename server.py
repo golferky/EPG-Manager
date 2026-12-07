@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261206a"
+VERSION = "v20261207a"
 
 app = Flask(__name__)
 
@@ -5524,9 +5524,21 @@ def _completeness_shows():
 
 @app.route('/epg-web/api/series-completeness')
 def api_series_completeness():
-    """``?show=`` (or every 24/7 show): how complete each series is in Plex.  Read-only."""
+    """``?show=`` (or every 24/7 show): how complete each series is in Plex.  Read-only.
+
+    A show that is only in the capture history (not a chosen 24/7 channel now) and that TMDb has no series for, such as a
+    film channel captured as "Shrek", is left out instead of being listed with an error."""
     asked = str(request.args.get('show') or '').strip()
-    return jsonify({'ok': True, 'shows': [_series_completeness(name) for name in ([asked] if asked else _completeness_shows())]})
+    if asked:
+        return jsonify({'ok': True, 'shows': [_series_completeness(asked)]})
+    chosen = {str(c.get('show') or '').strip() for c in _filler_config()['filler_channels'] if not c.get('film')}
+    shows = []
+    for name in _completeness_shows():
+        result = _series_completeness(name)
+        if name not in chosen and 'has no series named' in str(result.get('error') or ''):
+            continue
+        shows.append(result)
+    return jsonify({'ok': True, 'shows': shows})
 
 
 @app.route('/epg-web/api/guide-descriptions')
