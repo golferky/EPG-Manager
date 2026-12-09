@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261209a"
+VERSION = "v20261209b"
 
 app = Flask(__name__)
 
@@ -5663,14 +5663,15 @@ def _active_booking_windows():
 
 
 def _free_airings(progs, bookings, eagle_channels, ps_channels, ps_limit=1, eagle_expiry=None, now=None,
-                  eagle_usable=True, ps_usable=True):
+                  eagle_usable=True, ps_usable=True, clashes=None):
     """The airings that could be recorded without a clash, as a list (the guide's "only what I can record" view).
 
     An airing is free when its channel is carried by a provider whose connection(s) are not all booked during the
     airing: Eaglecast (one connection, and only up to its end date) or PrimeStreams (``ps_limit`` connections).  An
     airing that already has a booking of its own stays in the list, since it is not a clash.  An airing that is over is
     left out.  ``bookings`` are the active ones from ``_active_booking_windows`` with channel ids already in the same
-    form as the airings'.
+    form as the airings'.  When ``clashes`` is a list, every airing that a provider carries but whose connections are
+    all booked then is appended to it (the guide blanks those after you book one).
     """
     now = time.time() if now is None else now
     eagle_busy = [(b['start_ts'], b['stop_ts']) for b in bookings if b['provider'] == 'eaglecast']
@@ -5687,11 +5688,18 @@ def _free_airings(progs, bookings, eagle_channels, ps_channels, ps_limit=1, eagl
             out.append(p)               # already booked: not a clash
             continue
         eagle_ok = (eagle_usable and cid in eagle_channels and not (eagle_expiry and stop > eagle_expiry)
-                    and not any(bs < stop and be > start for bs, be in eagle_busy))
+                    and not any(bs - CONNECTION_HANDOVER_SECONDS < stop and be + CONNECTION_HANDOVER_SECONDS > start
+                            for bs, be in eagle_busy))
         ps_ok = (ps_usable and cid in ps_channels
-                 and sum(1 for bs, be in ps_busy if bs < stop and be > start) < max(1, ps_limit))
+                 and sum(1 for bs, be in ps_busy if bs - CONNECTION_HANDOVER_SECONDS < stop
+                and be + CONNECTION_HANDOVER_SECONDS > start) < max(1, ps_limit))
         if eagle_ok or ps_ok:
             out.append(p)
+        elif clashes is not None:
+            carried = ((eagle_usable and cid in eagle_channels and not (eagle_expiry and stop > eagle_expiry))
+                       or (ps_usable and cid in ps_channels))
+            if carried:
+                clashes.append(p)
     return out
 
 
@@ -6066,6 +6074,24 @@ def api_guide():
             ordered_channels = [c for c in ordered_channels if c['id'] in left]      # no empty rows in this view
         except Exception as exc:
             print(f'[guide] could not work out which airings are free: {exc}')
+    elif progs_in_window:
+        # Airings that clash with a booking come back marked, so the grid shows them blank (the booked one stays).
+        try:
+            eagle_ids_now = {id_to_canonical.get(c, c) for c in get_eaglecast_channel_ids(guide_db_path)}
+            ps_ids_now = {id_to_canonical.get(c, c) for c in get_ps_channel_ids(guide_db_path, movies_db_path)}
+            bookings_now = [dict(b, channel_id=id_to_canonical.get(b['channel_id'], b['channel_id']))
+                            for b in _active_booking_windows()]
+            if bookings_now:
+                clashing = []
+                _free_airings(progs_in_window, bookings_now, eagle_ids_now, ps_ids_now,
+                              _primestreams_max_connections(), _eaglecast_expiry()[0],
+                              eagle_usable=_eaglecast_enabled(),
+                              ps_usable=_primestreams_enabled() and _primestreams_health().get('state')
+                              not in ('inactive', 'refused'), clashes=clashing)
+                for p in clashing:
+                    p['clash'] = True
+        except Exception as exc:
+            print(f'[guide] could not mark clashing airings: {exc}')
     plex_unchecked = 0
     if plex_gap_only:
         try:
@@ -14726,7 +14752,7 @@ async function quickRecord(key, btnEl, confirmChannel=false) {
       btnEl.textContent = '⏱';
       btnEl.title = d.stopped_capture ? 'Queued. The 24/7 capture was using PrimeStreams and is being stopped to make room.' : 'Queued';
       _guideRecMap[key] = {status:'queued', autoUpgrade:false};
-      refreshGuideForFilters();
+      refreshGuideSoon();
     } else {
       btnEl.textContent = '⏺';
       btnEl.className = 'rec-btn';
@@ -15187,7 +15213,7 @@ document.addEventListener('DOMContentLoaded', loadOverlapBar);
 // Keep the bar in step with what you do: look again right after anything that books, cancels or moves a recording,
 // when you come back to this tab, and every minute (it used to be every 10, so a cancelled booking kept showing).
 function overlapBarSoon(url) {
-  if (/record/.test(String(url || ''))) { setTimeout(loadOverlapBar, 1500); refreshGuideForFilters(); }
+  if (/record/.test(String(url || ''))) { setTimeout(loadOverlapBar, 1500); refreshGuideSoon(); }
 }
 // With Only what I can record (or Not in Plex) ticked, the grid is filtered by the server, so a booking, a cancel or a
 // move changes which airings qualify: fetch the guide again a moment after one (once for a burst), when you come back
@@ -15205,6 +15231,11 @@ function refreshGuideForFilters() {
   if (!guideFiltersOn()) return;
   clearTimeout(_guideFilterTimer);
   _guideFilterTimer = setTimeout(() => { if (guideFiltersOn() && guideTabVisible()) fetchAndRenderGuide(); }, 1500);
+}
+// After any booking, cancel or move the grid is fetched again (filters or not) so airings that now clash go blank.
+function refreshGuideSoon() {
+  clearTimeout(_guideFilterTimer);
+  _guideFilterTimer = setTimeout(() => { if (guideTabVisible()) fetchAndRenderGuide(); }, 600);
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshGuideForFilters(); });
 setInterval(() => { if (guideFiltersOn() && guideTabVisible()) fetchAndRenderGuide(); }, 300000);
@@ -15729,6 +15760,7 @@ function renderGuide() {
       progHTML += `<div class="prog-block" style="left:0;width:${totalPx - 2}px;opacity:0.35;font-style:italic;cursor:default;background:#555;">No guide data</div>`;
     }
     for (const p of chProgs) {
+      if (p.clash) continue;   // blank: a booking now holds the connection this airing would need
       const pStart = Math.max(p.start_ts, wsTs);
       const pEnd   = Math.min(p.stop_ts,  weTs);
       const left   = (pStart - wsTs) / 60 * PX_PER_MIN;
@@ -17130,7 +17162,7 @@ async function recordAiring(airing, title, button, allowCommercialMovie=false, y
     }
     startRecPoll();
     refreshGuideRecMap().then(() => renderGuide());
-    refreshGuideForFilters();
+    refreshGuideSoon();
   } else {
     btn.disabled = false; btn.textContent = allowCommercialMovie ? '● Record remaining' : '⏱ Record';
     if (r.slot_full) showSlotFullModal(r, () => recordAiring(airing, title, btn, allowCommercialMovie, year));
