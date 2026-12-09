@@ -3902,3 +3902,20 @@ class DiskReportTests(unittest.TestCase):
             api.claim(300)
             api.report_paused("no drive")
         self.assertEqual([p["disks"] for p in sent], [[{"label": "d", "total": 10, "free": 4}]] * 2)
+
+
+class PreflightTimingLogTests(unittest.TestCase):
+    def test_the_log_line_says_where_the_time_went_and_how_late_the_capture_began(self):
+        import io, contextlib
+        job = {'title': 'The Man', 'id': '88858c0d', 'start_ts': 1000.0}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            recording_agent.log_preflight_timing(job, {'connection check': 0.3, 'Plex check': 0.4, 'stream test': 85.0}, 900.0, 1085.0)
+        line = out.getvalue()
+        self.assertIn('[timing] The Man (88858c0d)', line)
+        self.assertIn('stream test 85.0 s', line)
+        self.assertIn('claimed 100 s before its start', line)
+        self.assertIn('began +85 s from the start', line)
+
+    def test_a_bad_step_table_never_raises(self):
+        recording_agent.log_preflight_timing({'title': 'X'}, {'a': 'not a number'}, 0, 0)

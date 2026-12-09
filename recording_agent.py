@@ -31,7 +31,7 @@ DEFAULT_RECORDING_TAIL_SECONDS = 45
 # Shown in the recorder's log when it connects.  Bump it with every change to the recorder,
 # the same way as the dashboard's VERSION: "v" + the date + a letter (a, b, c ...), the
 # letter starting again at "a" on a new day.
-AGENT_VERSION = "v20261204b"
+AGENT_VERSION = "v20261209a"
 TERMINAL_STATES = {
     'done', 'done_ts', 'cancelled', 'failed', 'error',
     'skipped_existing_better', 'skipped_too_short',
@@ -359,6 +359,20 @@ SHORT_RECORDING_FRACTION = 0.04
 # than half a minute after the scheduled one, means part of the film is missing.  TV keeps the looser rule above.
 MOVIE_MAX_MISSING_SECONDS = 60
 MOVIE_MAX_LATE_START_SECONDS = 30
+
+
+def log_preflight_timing(job, steps, preflight_began, capture_began):
+    """One log line saying where the time before the capture went (the log has no clock, so a late start could not be
+    explained: The Man, Dec 9, started 85 s late and nothing said why).  Also says how long the booking had to spare."""
+    try:
+        parts = ', '.join(f'{name} {seconds:.1f} s' for name, seconds in steps.items())
+        spare = float(job['start_ts']) - preflight_began
+        late = float(capture_began) - float(job['start_ts'])
+        print(f'[timing] {job["title"]} ({job["id"]}): checks before capture took {sum(steps.values()):.1f} s '
+              f'({parts}); it was claimed {spare:.0f} s before its start and the capture began {late:+.0f} s from the start',
+              flush=True)
+    except Exception:
+        pass                                    # a log line must never stop a recording
 
 
 def late_start_seconds(capture_began, start_ts):
@@ -1508,13 +1522,21 @@ def process_job(api, job, cfg, adopt=None):
             return
         remaining = max(60, int(float(adopt.get('end_time') or 0) - time.time()))
     else:
+        steps = {}                                # seconds each step before the capture took, logged once the capture starts
+        preflight_began = time.time()
         api.patient_heartbeat(job['id'], 'preflight', message='Checking Plex and incoming stream quality')
+        steps['heartbeat'] = time.time() - preflight_began
+        mark = time.time()
         if not wait_for_free_connection(api, job, cfg):
             return
+        steps['connection check'] = time.time() - mark
+        mark = time.time()
         candidates = (find_tv_episode_candidates(
             library_root, job['title'], episode['season'], episode['episode'], job.get('year', ''))
             if episode else ([] if is_series else find_movie_candidates(cfg, library_root, job['title'], job.get('year', ''))))
         existing_path, existing_probe = best_existing_copy(candidates, cfg['ffprobe'])
+        steps['Plex check'] = time.time() - mark
+        mark = time.time()
         try:
             incoming_probe = probe_incoming_stream(api, job, cfg, url)
         except Exception as exc:
@@ -1522,6 +1544,7 @@ def process_job(api, job, cfg, adopt=None):
             return
         if incoming_probe is None:        # cancelled while waiting to try again
             return
+        steps['stream test'] = time.time() - mark
         api.note_stream_info(job['id'], incoming_probe)
 
         incomplete_copy = bool(existing_probe and incomplete_for_scheduled_window(
@@ -1567,6 +1590,7 @@ def process_job(api, job, cfg, adopt=None):
     # continues instead of ending the recording early.
     if adopt is None:
         capture_began = time.time()
+        log_preflight_timing(job, steps, preflight_began, capture_began)
         end_time = capture_began + remaining
         save_state(cfg, job, stage='recording', quality=quality, decision=decision,
                    capture_began=capture_began, end_time=end_time, ts_path=str(ts_path))
