@@ -7622,6 +7622,14 @@ class NoRebookingOfAnAttemptedAiringTests(unittest.TestCase):
             attempted.assert_not_called()
 
 
+class GuideRefreshButtonTests(unittest.TestCase):
+    def test_the_header_refresh_button_calls_a_function_that_exists(self):
+        page = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertIn('id="btn-refresh" onclick="fetchAndRenderGuide()"', page)
+        self.assertIn("function fetchAndRenderGuide", page)
+        self.assertNotIn("loadGuide()", page)
+
+
 class GuideRefreshesAfterABookingTests(unittest.TestCase):
     """With a server-side guide filter ticked, the grid is fetched again after a booking, cancel or move."""
 
