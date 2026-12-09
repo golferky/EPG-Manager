@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261207c"
+VERSION = "v20261209a"
 
 app = Flask(__name__)
 
@@ -6758,7 +6758,7 @@ def _daily_recording_summary(rows, now, hours=24):
     ``rows`` are dicts with title, channel, start_ts, status, failure_reason and stream_provider.
     """
     since = now - hours * 3600
-    done = failed = skipped = minor = 0
+    done = failed = skipped = minor = dropped = 0
     problems = []
     for row in rows:
         start = row.get('start_ts') or 0
@@ -6769,6 +6769,8 @@ def _daily_recording_summary(rows, now, hours=24):
             done += 1
             if 'minor video errors' in str(row.get('quality_decision') or ''):
                 minor += 1
+        elif status in ('failed', 'error') and _is_deliberate_drop(row.get('failure_reason')):
+            dropped += 1                  # a booking the dashboard chose not to record: not a failure, not critical
         elif status in ('failed', 'error'):
             failed += 1
             reason = re.sub(r'https?://\S+', '<address>', str(row.get('failure_reason') or '')).strip()
@@ -6778,7 +6780,15 @@ def _daily_recording_summary(rows, now, hours=24):
         elif status.startswith('skipped'):
             skipped += 1
     problems.sort(key=lambda p: p['start_ts'], reverse=True)
-    return {'hours': hours, 'done': done, 'minor': minor, 'failed': failed, 'skipped': skipped, 'problems': problems}
+    return {'hours': hours, 'done': done, 'minor': minor, 'failed': failed, 'skipped': skipped, 'dropped': dropped,
+            'problems': problems}
+
+
+def _is_deliberate_drop(reason):
+    """True for a failure the dashboard chose ("Not recorded: ..."): an overlap, a film that needed the only connection, the
+    guide's year contradicting the booking.  A wrong-programme drop is a real provider problem and stays a failure."""
+    text = str(reason or '').lower()
+    return text.startswith('not recorded:') and 'wrong programme' not in text
 
 
 def _failure_kind(reason):
@@ -15137,12 +15147,13 @@ async function loadHealthBar() {
     const today = new Date().toISOString().slice(0, 10);
     if (localStorage.getItem('epg_health_dismissed') === today + ':' + d.failed) { bar.style.display = 'none'; return; }
     const text = document.getElementById('health-text');
+    const dropNote = d.dropped ? ' · ' + d.dropped + ' not recorded on purpose (a film or another booking needed the connection)' : '';
     if (d.failed) {
       const names = d.problems.slice(0, 3).map(p => p.title + ' (' + p.channel + ')').join(', ');
-      text.textContent = '🔎 Last 24 hours: ' + d.done + ' recorded' + (d.minor ? ' (' + d.minor + ' with minor blips)' : '') + ', ' + d.failed + ' critical: ' + names + (d.failed > 3 ? ' and ' + (d.failed - 3) + ' more' : '');
+      text.textContent = '🔎 Last 24 hours: ' + d.done + ' recorded' + (d.minor ? ' (' + d.minor + ' with minor blips)' : '') + ', ' + d.failed + ' critical: ' + names + (d.failed > 3 ? ' and ' + (d.failed - 3) + ' more' : '') + dropNote;
       bar.style.background = '#7f1d1d'; bar.style.color = '#fecaca';
     } else {
-      text.textContent = '🔎 Last 24 hours: ' + d.done + ' recorded' + (d.minor ? ' (' + d.minor + ' with minor blips)' : '') + ', none critical.';
+      text.textContent = '🔎 Last 24 hours: ' + d.done + ' recorded' + (d.minor ? ' (' + d.minor + ' with minor blips)' : '') + ', none critical.' + dropNote;
       bar.style.background = '#14532d'; bar.style.color = '#bbf7d0';
     }
     bar.style.display = '';

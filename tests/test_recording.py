@@ -5414,6 +5414,22 @@ class DailyRecordingSummaryTests(unittest.TestCase):
         self.assertNotIn('http', out['problems'][0]['reason'])
         self.assertIn('<address>', out['problems'][0]['reason'])
 
+    def test_a_booking_the_dashboard_chose_not_to_record_is_not_critical(self):
+        """Columbo, Dec 7: "a film needed the only free streaming connection" turned the bar red."""
+        rows = [self._row(2, 'failed', 'Columbo', 'Not recorded: a film needed the only free streaming connection at this time'),
+                self._row(3, 'failed', 'Overlap', 'Not recorded: it overlapped "X" on the only eaglecast connection'),
+                self._row(4, 'failed', 'Wrong', 'Not recorded: its stream was blocked after it delivered the wrong programme'),
+                self._row(5, 'failed', 'Real', 'Video is damaged: 90 decode errors')]
+        out = server._daily_recording_summary(rows, self.NOW)
+        self.assertEqual(out['dropped'], 2)
+        self.assertEqual(sorted(p['title'] for p in out['problems']), ['Real', 'Wrong'])     # the wrong-programme drop is a real fault
+        self.assertEqual(out['failed'], 2)
+
+    def test_the_bar_shows_the_dropped_count_as_a_plain_note(self):
+        html = server.app.test_client().get("/epg-web/").get_data(as_text=True)
+        self.assertIn("not recorded on purpose", html)
+        self.assertIn("', none critical.' + dropNote;", html)
+
     def test_a_quiet_day_has_no_problems(self):
         out = server._daily_recording_summary([self._row(1, 'done')], self.NOW)
         self.assertEqual((out['failed'], out['problems']), (0, []))
