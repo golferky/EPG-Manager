@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261209b"
+VERSION = "v20261209c"
 
 app = Flask(__name__)
 
@@ -13282,7 +13282,7 @@ tr:hover td{background:#141414;}
   <span class="badge-live" id="live-badge">● Server live</span>
   <span id="clock">--:-- --</span>
   <div class="spacer"></div>
-  <button class="btn btn-ghost btn-sm" id="btn-refresh" onclick="loadGuide()">Refresh</button>
+  <button class="btn btn-ghost btn-sm" id="btn-refresh" onclick="fetchAndRenderGuide()">Refresh</button>
   <button class="btn btn-ghost btn-sm" id="btn-fetch-guide" onclick="fetchGuide()">↻ Refresh Guide</button>
   <span id="conn-pill" style="font-size:12px;color:#94a3b8;white-space:nowrap;cursor:default;" title="Streaming connections open right now, asked of each provider"></span>
   <button class="btn btn-ghost btn-sm" id="rec-window-btn" onclick="openRecWindow()" title="What is recording and what is coming up">⏺ Recordings</button>
