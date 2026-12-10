@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261209c"
+VERSION = "v20261210a"
 
 app = Flask(__name__)
 
@@ -13282,7 +13282,7 @@ tr:hover td{background:#141414;}
   <span class="badge-live" id="live-badge">● Server live</span>
   <span id="clock">--:-- --</span>
   <div class="spacer"></div>
-  <button class="btn btn-ghost btn-sm" id="btn-refresh" onclick="fetchAndRenderGuide()">Refresh</button>
+  <button class="btn btn-ghost btn-sm" id="btn-refresh" onclick="refreshCurrentTab()">Refresh</button>
   <button class="btn btn-ghost btn-sm" id="btn-fetch-guide" onclick="fetchGuide()">↻ Refresh Guide</button>
   <span id="conn-pill" style="font-size:12px;color:#94a3b8;white-space:nowrap;cursor:default;" title="Streaming connections open right now, asked of each provider"></span>
   <button class="btn btn-ghost btn-sm" id="rec-window-btn" onclick="openRecWindow()" title="What is recording and what is coming up">⏺ Recordings</button>
@@ -14085,6 +14085,13 @@ function switchTab(name) {
     t.classList.toggle('active', names[i] === name));
   document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
   document.getElementById('pane-'+name).classList.add('active');
+  _currentTab = name;
+  if (name !== 'guide') loadTabContent(name);   // the guide loads itself as before
+}
+// Load what a tab shows.  The header Refresh button runs this for the tab you are looking at.
+var _currentTab = 'guide';
+function loadTabContent(name) {
+  if (name === 'guide') { fetchAndRenderGuide(); return; }
   if (name === 'recommendations') loadRecs();
   if (name === 'channels') loadChannels();
   if (name === '247') load247();
@@ -14096,6 +14103,7 @@ function switchTab(name) {
   if (name === 'planner') loadPlanner();
   if (name === 'reports') { loadReports(); loadSeriesCompleteness(); }
 }
+function refreshCurrentTab() { loadTabContent(_currentTab); }
 
 // ── Settings ──────────────────────────────────────────────────────────────────
 async function openSettings() {

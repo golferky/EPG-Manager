@@ -115,7 +115,7 @@ Read this first. It records how the owner's machines are set up and how changes 
 
 - Clashing airings go blank (dashboard v20261209b): `/epg-web/api/guide` marks every airing a provider carries but whose connection is booked (`clash: true`, from `_free_airings(..., clashes=list)`, always, filters or not) and the grid skips those blocks, leaving the cell empty; a booked airing stays. The grid is fetched again 0.6 s after any booking, cancel or move (`refreshGuideSoon`). `_free_airings` now pads busy windows by `CONNECTION_HANDOVER_SECONDS`, so an airing touching a booking (Bewitched S8E16 after a booked S8E15) counts as a clash, as the booking check does.
 
-- Header Refresh button (dashboard v20261209c): it called `loadGuide()`, which never existed, so it did nothing; it now calls `fetchAndRenderGuide()`.
+- Header Refresh button (dashboard v20261209c, v20261210a): it called `loadGuide()`, which never existed, so it did nothing; v20261209c made it call `fetchAndRenderGuide()`, which only helped on the Guide tab, so v20261210a has it call `refreshCurrentTab()`, which reloads whatever tab is showing (`loadTabContent`, the same loaders `switchTab` runs; `_currentTab` is set by `switchTab`).
 
 - Mac mini recorder `max_concurrent_recordings` is 2 (set in `recording_agent.json` on Dec 4; the built-in default is 6): one slot per provider. It is only a ceiling; the dashboard never hands out more than one Eaglecast and `max_connections` PrimeStreams jobs at a time.
 
