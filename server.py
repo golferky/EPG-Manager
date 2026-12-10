@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261210c"
+VERSION = "v20261210d"
 
 app = Flask(__name__)
 
@@ -17623,7 +17623,7 @@ function renderPlexSeries() {
     }).join('');
     return `<details style="border-bottom:1px solid #1e293b;padding:10px 0;">
       <summary style="cursor:pointer;display:flex;align-items:center;gap:10px;">
-        <span style="font-weight:650;color:#e2e8f0;flex:1;">${esc(show.title)}${show.tracked ? ' <span style="font-size:10px;color:#60a5fa;border:1px solid #2563eb;border-radius:3px;padding:1px 4px;">TRACKING</span>' : ''}</span>
+        <span style="font-weight:650;color:#e2e8f0;min-width:300px;max-width:50%;">${esc(show.title)}${show.tracked ? ' <span style="font-size:10px;color:#60a5fa;border:1px solid #2563eb;border-radius:3px;padding:1px 4px;">TRACKING</span>' : ''}</span>
         <span style="color:#94a3b8;font-size:12px;">${show.episode_count} episode${show.episode_count === 1 ? '' : 's'}</span>
         <span style="font-size:12px;color:${show.missing_count ? '#fca5a5' : '#86efac'};">${show.missing_count ? show.missing_count + ' missing' : (show.catalog_found ? 'Complete' : 'No gaps')}</span>
       </summary>
