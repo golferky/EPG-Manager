@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261210a"
+VERSION = "v20261210b"
 
 app = Flask(__name__)
 
@@ -17492,7 +17492,7 @@ function renderPlexSeries() {
         <span style="color:#e2e8f0;font-weight:600;">Season ${season.season}</span> · ${have}<br>${missing}
       </div>`;
     }).join('');
-    return `<details style="border-bottom:1px solid #1e293b;padding:10px 0;" ${show.missing_count ? 'open' : ''}>
+    return `<details style="border-bottom:1px solid #1e293b;padding:10px 0;">
       <summary style="cursor:pointer;display:flex;align-items:center;gap:10px;">
         <span style="font-weight:650;color:#e2e8f0;flex:1;">${esc(show.title)}${show.tracked ? ' <span style="font-size:10px;color:#60a5fa;border:1px solid #2563eb;border-radius:3px;padding:1px 4px;">TRACKING</span>' : ''}</span>
         <span style="color:#94a3b8;font-size:12px;">${show.episode_count} episode${show.episode_count === 1 ? '' : 's'}</span>

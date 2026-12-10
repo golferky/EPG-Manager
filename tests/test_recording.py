@@ -7622,6 +7622,14 @@ class NoRebookingOfAnAttemptedAiringTests(unittest.TestCase):
             attempted.assert_not_called()
 
 
+class PlexSeriesClosedTests(unittest.TestCase):
+    def test_every_series_starts_folded(self):
+        page = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        body = page[page.index("function renderPlexSeries"):page.index("// ── Recommendations")]
+        self.assertNotIn("'open'", body)
+        self.assertIn("<details", body)
+
+
 class GuideRefreshButtonTests(unittest.TestCase):
     def test_the_header_refresh_button_calls_a_function_that_exists(self):
         page = server.app.test_client().get("/epg-web").get_data(as_text=True)
