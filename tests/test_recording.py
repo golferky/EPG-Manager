@@ -7622,6 +7622,47 @@ class NoRebookingOfAnAttemptedAiringTests(unittest.TestCase):
             attempted.assert_not_called()
 
 
+class FailurePatternsTests(unittest.TestCase):
+    NOW = 1_800_000_000.0
+
+    def _row(self, hours_ago, status="done", reason="", provider="eaglecast", minutes=90, series=0, channel="Ch A"):
+        start = self.NOW - hours_ago * 3600
+        return {"channel_id": channel, "channel": channel, "start_ts": start, "stop_ts": start + minutes * 60,
+                "status": status, "failure_reason": reason, "stream_provider": provider, "is_series": series}
+
+    def test_counts_attempts_and_failures_and_leaves_out_cancelled_and_deliberate_drops(self):
+        rows = [self._row(5), self._row(6, "failed", "Recording ended early: 80 min captured"),
+                self._row(7, "failed", "Not recorded: a film needed the only free streaming connection"),
+                self._row(8, "failed", "Cancelled by user"), self._row(9, "cancelled")]
+        out = server._failure_patterns(rows, self.NOW, 30)
+        self.assertEqual(out["totals"], {"attempts": 2, "failed": 1, "dropped": 1, "pct": 50})
+        self.assertEqual(out["by_kind"][0]["label"], "streams that end early")
+
+    def test_groups_by_provider_length_and_type_and_marks_small_samples(self):
+        rows = [self._row(5, provider="primestreams", minutes=45, series=1),
+                self._row(6, "failed", "x", provider="primestreams", minutes=45, series=1),
+                self._row(30, provider="eaglecast", minutes=130)]
+        out = server._failure_patterns(rows, self.NOW, 30)
+        prov = {r["label"]: r for r in out["by_provider"]}
+        self.assertEqual(prov["PrimeStreams"]["attempts"], 2)
+        self.assertEqual(prov["PrimeStreams"]["failed"], 1)
+        self.assertTrue(prov["PrimeStreams"]["few"])
+        self.assertEqual({r["label"] for r in out["by_length"]}, {"under 60 min", "120 min or more"})
+        self.assertEqual({r["label"] for r in out["by_type"]}, {"episodes", "films"})
+
+    def test_days_limits_the_period_and_zero_means_everything(self):
+        rows = [self._row(5), self._row(24 * 40)]
+        self.assertEqual(server._failure_patterns(rows, self.NOW, 30)["totals"]["attempts"], 1)
+        self.assertEqual(server._failure_patterns(rows, self.NOW, 0)["totals"]["attempts"], 2)
+
+    def test_endpoint_is_read_only_and_the_card_is_on_the_health_tab(self):
+        client = server.app.test_client()
+        self.assertEqual(client.post("/epg-web/api/recording-health/failure-patterns").status_code, 405)
+        page = client.get("/epg-web").get_data(as_text=True)
+        self.assertIn("Failure patterns", page)
+        self.assertIn("loadFailurePatterns(); loadBlockedFeeds();", page)
+
+
 class PlexSeriesClosedTests(unittest.TestCase):
     def test_every_series_starts_folded(self):
         page = server.app.test_client().get("/epg-web").get_data(as_text=True)

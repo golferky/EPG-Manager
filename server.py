@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261210b"
+VERSION = "v20261210c"
 
 app = Flask(__name__)
 
@@ -7082,6 +7082,122 @@ def api_recording_health_channel_report():
         include_reset=request.args.get('include_reset') == '1')})
 
 
+FAILURE_PATTERN_SMALL_SAMPLE = 5      # a row with fewer attempts than this is marked "few"
+
+
+def _failure_patterns(rows, now, days=30):
+    """Where recordings fail, counted several ways, so we can learn when NOT to record.  Observation only: nothing here
+    blocks, moves or limits a booking.
+
+    ``rows`` are dicts with start_ts, stop_ts, status, failure_reason, stream_provider, channel, channel_id and
+    is_series.  Only finished attempts count: recorded (done) and failed.  A cancelled booking and one we chose not to
+    record ("Not recorded: ...") are not attempts (they are reported as ``dropped``).  ``days`` 0 means all history.
+    """
+    since = 0 if not days else now - days * 86400
+    dims = {name: {} for name in ('hour', 'weekday', 'provider', 'channel', 'kind', 'length', 'type', 'provider_hour')}
+    totals = {'attempts': 0, 'failed': 0, 'dropped': 0}
+    weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+
+    def put(dim, key, label, failed, extra=None):
+        slot = dims[dim].setdefault(key, {'label': label, 'attempts': 0, 'failed': 0, 'order': key})
+        slot['attempts'] += 1
+        if failed:
+            slot['failed'] += 1
+        if extra:
+            slot.update(extra)
+
+    for row in rows:
+        start = row.get('start_ts') or 0
+        if not (since <= start <= now):
+            continue
+        status = _rec_status_base(row.get('status'))
+        failed = status in ('failed', 'error')
+        if not (failed or status in ('done', 'done_ts')):
+            continue
+        reason = row.get('failure_reason')
+        if failed and _is_deliberate_drop(reason):
+            totals['dropped'] += 1
+            continue
+        if failed and str(reason or '').strip().lower() == 'cancelled by user':
+            continue
+        totals['attempts'] += 1
+        totals['failed'] += 1 if failed else 0
+        local = _local_dt(start)
+        provider = row.get('stream_provider') or 'primestreams'
+        minutes = max(0, int(((row.get('stop_ts') or start) - start) / 60))
+        put('hour', local.hour, '%d:00' % local.hour, failed)
+        put('weekday', local.weekday(), weekdays[local.weekday()], failed)
+        put('provider', provider, 'Eaglecast' if provider == 'eaglecast' else 'PrimeStreams', failed)
+        put('channel', row.get('channel_id') or row.get('channel') or '?', row.get('channel') or '?', failed)
+        bucket = (0, 'under 60 min') if minutes < 60 else (1, '60 to 90 min') if minutes < 90 \
+            else (2, '90 to 120 min') if minutes < 120 else (3, '120 min or more')
+        put('length', bucket[0], bucket[1], failed)
+        put('type', 1 if row.get('is_series') else 0, 'episodes' if row.get('is_series') else 'films', failed)
+        band = (0, 'midnight to 6 AM') if local.hour < 6 else (1, '6 AM to noon') if local.hour < 12 \
+            else (2, 'noon to 6 PM') if local.hour < 18 else (3, '6 PM to midnight')
+        put('provider_hour', (provider, band[0]), '%s, %s' % ('Eaglecast' if provider == 'eaglecast' else 'PrimeStreams', band[1]), failed)
+        if failed:
+            kind = _failure_kind(reason)
+            slot = dims['kind'].setdefault(kind, {'label': kind, 'attempts': 0, 'failed': 0, 'order': kind})
+            slot['failed'] += 1
+            slot['attempts'] += 1
+
+    def finish(dim, sort_by_rate=False, limit=0):
+        out = []
+        for slot in dims[dim].values():
+            slot = dict(slot)
+            slot['pct'] = round(100 * slot['failed'] / slot['attempts']) if slot['attempts'] else 0
+            slot['few'] = slot['attempts'] < FAILURE_PATTERN_SMALL_SAMPLE
+            slot.pop('order', None)
+            out.append(slot)
+        if sort_by_rate:
+            out.sort(key=lambda x: (-x['failed'], -x['pct'], x['label']))
+        else:
+            order = {id(v): k for k, v in dims[dim].items()}
+            out.sort(key=lambda x: x['label'])
+        return out[:limit] if limit else out
+
+    def ordered(dim):
+        items = sorted(dims[dim].items(), key=lambda kv: kv[0])
+        out = []
+        for _key, slot in items:
+            slot = dict(slot)
+            slot['pct'] = round(100 * slot['failed'] / slot['attempts']) if slot['attempts'] else 0
+            slot['few'] = slot['attempts'] < FAILURE_PATTERN_SMALL_SAMPLE
+            slot.pop('order', None)
+            out.append(slot)
+        return out
+
+    kinds = finish('kind', sort_by_rate=True)
+    for k in kinds:                 # for a kind, only the failures mean anything
+        k.pop('attempts', None); k.pop('pct', None); k.pop('few', None)
+    totals['pct'] = round(100 * totals['failed'] / totals['attempts']) if totals['attempts'] else 0
+    return {'days': days, 'totals': totals, 'small_sample': FAILURE_PATTERN_SMALL_SAMPLE,
+            'by_hour': ordered('hour'), 'by_weekday': ordered('weekday'), 'by_provider': ordered('provider'),
+            'by_provider_and_time': ordered('provider_hour'), 'by_length': ordered('length'),
+            'by_type': ordered('type'), 'by_kind': kinds,
+            'by_channel': finish('channel', sort_by_rate=True, limit=15)}
+
+
+@app.route('/epg-web/api/recording-health/failure-patterns')
+def api_recording_health_failure_patterns():
+    """Read-only: where and when recordings fail (``?days=30``, 0 for all history).  It limits nothing."""
+    try:
+        days = max(0, min(int(request.args.get('days', 30)), 3650))
+    except ValueError:
+        days = 30
+    try:
+        conn = sqlite3.connect(_guide_db_path(), timeout=30)
+        conn.row_factory = sqlite3.Row
+        rows = [dict(r) for r in conn.execute('''SELECT channel_id, channel, start_ts, stop_ts, status, failure_reason,
+                                                        stream_provider, is_series
+                                                 FROM recordings WHERE start_ts <= ?''', (time.time(),)).fetchall()]
+        conn.close()
+    except Exception as exc:
+        return jsonify({'error': str(exc)}), 500
+    return jsonify(_failure_patterns(rows, time.time(), days))
+
+
 @app.route('/epg-web/api/recording-health/channel-reset', methods=['POST'])
 def api_recording_health_channel_reset():
     """Reset a channel's history (only recordings from now on count against it), or clear that reset."""
@@ -13747,6 +13863,19 @@ tr:hover td{background:#141414;}
   <div class="card" style="margin-top:12px;">
     <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
       <div>
+        <h2 style="margin:0;">🔎 Failure patterns</h2>
+        <div style="font-size:12px;color:#64748b;margin-top:3px;">When and where recordings fail, so we can learn when not to record. It only watches: nothing here blocks or limits a booking. A row marked "few" has too little data to trust.</div>
+      </div>
+      <select id="fpat-days" onchange="loadFailurePatterns()" style="margin-left:auto;background:#1a1a1a;border:1px solid #2d2d2d;border-radius:6px;color:#cbd5e1;padding:5px 8px;font-size:12px;">
+        <option value="14">14 days</option><option value="30" selected>30 days</option><option value="90">90 days</option><option value="0">All history</option>
+      </select>
+      <button class="btn btn-ghost btn-sm" onclick="loadFailurePatterns()">Refresh</button>
+    </div>
+    <div id="fpat-body" style="font-size:13px;"></div>
+  </div>
+  <div class="card" style="margin-top:12px;">
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
+      <div>
         <h2 style="margin:0;">🚫 Blocked feeds</h2>
         <div style="font-size:12px;color:#64748b;margin-top:3px;">Streams that kept delivering the wrong programme are blocked for a while so they stop costing you films. What was done and what to do is listed for each.</div>
       </div>
@@ -14097,7 +14226,7 @@ function loadTabContent(name) {
   if (name === '247') load247();
   if (name === 'schedule') { loadSchedule(); loadSeriesRecordings(); }
   if (name === 'plex-series') loadPlexSeries();
-  if (name === 'health') { loadRecordingHealth(); loadStatsSince(); loadChannelReport(); loadBlockedFeeds(); loadCommercialReview(); loadIncompletePlexCopies(); loadPlexTransferDebris(); loadRawLogFiles(); loadRecFiles(); }
+  if (name === 'health') { loadRecordingHealth(); loadStatsSince(); loadChannelReport(); loadFailurePatterns(); loadBlockedFeeds(); loadCommercialReview(); loadIncompletePlexCopies(); loadPlexTransferDebris(); loadRawLogFiles(); loadRecFiles(); }
   if (name === 'conversions') { loadTsFiles(); pollConversions(); }
   if (name === 'storage') loadStorageTab();
   if (name === 'planner') loadPlanner();
@@ -18486,6 +18615,41 @@ async function loadChannelReport() {
         + '<div class="chrec-detail" style="display:none;margin:8px 0 0 14px;"></div></div>';
     }).join('');
   } catch (e) { list.textContent = 'Could not load the channel report: ' + e.message; }
+}
+
+// Where and when recordings fail (read-only; nothing here limits a booking).
+async function loadFailurePatterns() {
+  const box = document.getElementById('fpat-body');
+  if (!box) return;
+  box.textContent = 'Loading…';
+  try {
+    const days = document.getElementById('fpat-days').value;
+    const d = await (await fetch('/epg-web/api/recording-health/failure-patterns?days=' + days)).json();
+    if (d.error) throw new Error(d.error);
+    const t = d.totals;
+    const table = (title, rows) => {
+      if (!rows.length) return '';
+      return '<div style="min-width:260px;flex:1;"><div style="color:#e2e8f0;font-weight:600;margin-bottom:4px;">' + esc(title) + '</div>'
+        + '<table style="width:100%;border-collapse:collapse;font-size:12px;">'
+        + rows.map(r => {
+          const color = r.few ? '#64748b' : (r.pct >= 50 ? '#f87171' : r.pct >= 25 ? '#fbbf24' : '#94a3b8');
+          return '<tr style="border-top:1px solid #1e293b;"><td style="padding:3px 6px;color:#cbd5e1;">' + esc(r.label) + '</td>'
+            + '<td style="padding:3px 6px;text-align:right;color:#94a3b8;">' + r.attempts + ' tried</td>'
+            + '<td style="padding:3px 6px;text-align:right;color:' + color + ';">' + r.failed + ' failed (' + r.pct + '%)' + (r.few ? ' few' : '') + '</td></tr>';
+        }).join('') + '</table></div>';
+    };
+    const kinds = d.by_kind.length
+      ? '<div style="min-width:260px;flex:1;"><div style="color:#e2e8f0;font-weight:600;margin-bottom:4px;">What went wrong</div>'
+        + d.by_kind.map(k => '<div style="color:#94a3b8;font-size:12px;padding:2px 6px;">' + k.failed + ' x ' + esc(k.label) + '</div>').join('') + '</div>' : '';
+    box.innerHTML = '<div style="color:#94a3b8;margin-bottom:8px;">' + t.attempts + ' recordings tried, ' + t.failed + ' failed (' + t.pct + '%)'
+      + (t.dropped ? ', plus ' + t.dropped + ' not recorded on purpose (left out)' : '') + '. Cancelled ones are left out too.</div>'
+      + '<div style="display:flex;gap:18px;flex-wrap:wrap;margin-bottom:14px;">'
+      + table('By provider', d.by_provider) + table('By provider and time of day', d.by_provider_and_time) + kinds + '</div>'
+      + '<div style="display:flex;gap:18px;flex-wrap:wrap;margin-bottom:14px;">'
+      + table('By hour it started', d.by_hour) + '<div style="min-width:260px;flex:1;">'
+      + table('By weekday', d.by_weekday) + '<div style="height:10px;"></div>' + table('By length', d.by_length) + '<div style="height:10px;"></div>' + table('Films or episodes', d.by_type) + '</div></div>'
+      + '<div style="display:flex;gap:18px;flex-wrap:wrap;">' + table('Channels with the most failures', d.by_channel) + '</div>';
+  } catch (e) { box.textContent = 'Could not load the failure patterns: ' + e.message; }
 }
 
 // The streams blocked for delivering the wrong programme: why, what was done, what to do, and a way to release them.
