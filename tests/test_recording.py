@@ -7625,7 +7625,9 @@ class NoRebookingOfAnAttemptedAiringTests(unittest.TestCase):
 class GuideRefreshButtonTests(unittest.TestCase):
     def test_the_header_refresh_button_calls_a_function_that_exists(self):
         page = server.app.test_client().get("/epg-web").get_data(as_text=True)
-        self.assertIn('id="btn-refresh" onclick="fetchAndRenderGuide()"', page)
+        self.assertIn('id="btn-refresh" onclick="refreshCurrentTab()"', page)
+        self.assertIn("function refreshCurrentTab()", page)
+        self.assertIn("if (name === 'plex-series') loadPlexSeries();", page)
         self.assertIn("function fetchAndRenderGuide", page)
         self.assertNotIn("loadGuide()", page)
 
