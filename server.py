@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261210e"
+VERSION = "v20261210f"
 
 app = Flask(__name__)
 
@@ -17697,7 +17697,8 @@ function downloadWantedNoAiring() {
   const q = v => '"' + String(v === null || v === undefined ? '' : v).replace(/"/g, '""') + '"';
   const lines = [['Title', 'Year', 'Days waiting', 'Added', 'Why', 'IMDb'].map(q).join(',')];
   rows.slice().sort((a, b) => (b.age_days || 0) - (a.age_days || 0)).forEach(r => {
-    const imdb = /^tt[0-9]+$/.test(r.imdb_id || '') ? 'https://www.imdb.com/title/' + r.imdb_id + '/' : '';
+    const imdb = /^tt[0-9]+$/.test(r.imdb_id || '') ? 'https://www.imdb.com/title/' + r.imdb_id + '/'
+      : 'https://www.imdb.com/find/?q=' + encodeURIComponent(r.title + (r.year ? ' ' + r.year : ''));   // no id saved: a search link
     lines.push([r.title, r.year, r.age_days, r.added, r.ad_supported_only ? 'only on channels with ads' : 'no airing in the guide', imdb].map(q).join(','));
   });
   const blob = new Blob([lines.join(String.fromCharCode(13, 10))], {type: 'text/csv'});
