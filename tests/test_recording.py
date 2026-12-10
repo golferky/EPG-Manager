@@ -7622,6 +7622,36 @@ class NoRebookingOfAnAttemptedAiringTests(unittest.TestCase):
             attempted.assert_not_called()
 
 
+class WantedNoAiringsTests(unittest.TestCase):
+    def test_toolbar_has_the_filter_and_the_download_and_the_js_runs_in_node(self):
+        import shutil as _sh, subprocess, textwrap
+        page = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertIn('id="wanted-noair"', page)
+        self.assertIn("downloadWantedNoAiring()", page)
+        if not _sh.which("node"):
+            self.skipTest("node is not installed")
+        start = page.index("function wantedNoAiring(r)")
+        end = page.index("function renderWantedTable()")
+        js = page[start:end].replace("function downloadWantedNoAiring", "function _unused_download")
+        script = textwrap.dedent("""
+            const document = {getElementById: () => ({checked: true})};
+            const localStorage = {setItem() {}};
+            function renderWantedTable() {}
+            %s
+            const films = [
+              {type: 'movie', in_plex: false, next_airing: null, scheduled: null},
+              {type: 'movie', in_plex: true, next_airing: null, scheduled: null},
+              {type: 'movie', in_plex: false, next_airing: {channel: 'x'}, scheduled: null},
+              {type: 'series', in_plex: false, next_airing: null, scheduled: null},
+              {type: 'movie', in_plex: false, next_airing: null, scheduled: {count: 1}},
+            ];
+            const got = films.filter(wantedNoAiring).length;
+            if (got !== 1 || !wantedNoAiringOn()) { console.error('bad', got); process.exit(1); }
+        """) % js
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+
 class FailurePatternsTests(unittest.TestCase):
     NOW = 1_800_000_000.0
 

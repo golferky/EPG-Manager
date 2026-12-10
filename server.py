@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261210d"
+VERSION = "v20261210e"
 
 app = Flask(__name__)
 
@@ -13688,6 +13688,8 @@ tr:hover td{background:#141414;}
     <button class="btn btn-primary" onclick="addWanted('movie')" style="font-weight:700;padding:8px 13px;">＋ Add Wanted Movie</button>
     <button class="btn btn-primary" onclick="addWanted('series')" style="font-weight:700;padding:8px 13px;">＋ Add Wanted Series</button>
     <button class="btn btn-ghost btn-sm" onclick="loadRecs()">Refresh</button>
+    <label style="font-size:12px;color:#cbd5e1;white-space:nowrap;cursor:pointer;" title="Films not in Plex that have no airing in the guide (or only on channels with ads)"><input id="wanted-noair" type="checkbox" onchange="wantedNoAiringChanged()"> Films with no airings</label>
+    <button class="btn btn-ghost btn-sm" onclick="downloadWantedNoAiring()" title="Download those films as a spreadsheet (CSV), for deciding what to buy on disc">⬇ Download list</button>
     <span style="color:#94a3b8;font-size:12px;">EPG Manager watches the guide for what you add. The Age column shows how long each title has been waiting.</span>
   </div>
   <div class="card" style="margin-bottom:12px;">
@@ -17677,8 +17679,38 @@ function wantedAutoStatus(r, a, airingArg, titleArg, yearArg) {
   return '';
 }
 // Draw the wanted titles: three groups, each sorted by the column you picked (if any) and open or closed as you left it.
+// A Wanted film with nothing to record: not in Plex, no airing in the guide (or only on channels with ads), nothing booked.
+function wantedNoAiring(r) {
+  return r.type !== 'series' && !r.in_plex && !r.next_airing && !r.scheduled;
+}
+function wantedNoAiringOn() {
+  const box = document.getElementById('wanted-noair');
+  return !!(box && box.checked);
+}
+function wantedNoAiringChanged() {
+  try { localStorage.setItem('epg_wanted_noair', wantedNoAiringOn() ? '1' : '0'); } catch (e) { /* not remembered */ }
+  renderWantedTable();
+}
+// A spreadsheet of those films, to decide which to buy on disc: title, year, days waiting, why, IMDb link.
+function downloadWantedNoAiring() {
+  const rows = (window._wantedData || []).filter(wantedNoAiring);
+  const q = v => '"' + String(v === null || v === undefined ? '' : v).replace(/"/g, '""') + '"';
+  const lines = [['Title', 'Year', 'Days waiting', 'Added', 'Why', 'IMDb'].map(q).join(',')];
+  rows.slice().sort((a, b) => (b.age_days || 0) - (a.age_days || 0)).forEach(r => {
+    const imdb = /^tt[0-9]+$/.test(r.imdb_id || '') ? 'https://www.imdb.com/title/' + r.imdb_id + '/' : '';
+    lines.push([r.title, r.year, r.age_days, r.added, r.ad_supported_only ? 'only on channels with ads' : 'no airing in the guide', imdb].map(q).join(','));
+  });
+  const blob = new Blob([lines.join(String.fromCharCode(13, 10))], {type: 'text/csv'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'wanted-no-airings.csv';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+}
 function renderWantedTable() {
-  const recs = window._wantedData || [];
+  const allRecs = window._wantedData || [];
+  const recs = wantedNoAiringOn() ? allRecs.filter(wantedNoAiring) : allRecs;
     const tbody = document.getElementById('rec-body');
     const renderRow = (r, groupClass, hidden) => {
       const a = r.next_airing;
@@ -17783,6 +17815,7 @@ function toggleSection(key) {
   applySections();
 }
 document.addEventListener('DOMContentLoaded', applySections);
+document.addEventListener('DOMContentLoaded', () => { const b = document.getElementById('wanted-noair'); if (b) b.checked = localStorage.getItem('epg_wanted_noair') === '1'; });
 // Every card on the Recording Health tab opens and closes by clicking its heading (remembered in the browser as epg_health_closed).
 function healthClosedState() {
   try { return JSON.parse(localStorage.getItem('epg_health_closed') || '{}') || {}; } catch (e) { return {}; }
