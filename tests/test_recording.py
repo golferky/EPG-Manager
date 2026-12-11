@@ -7668,6 +7668,80 @@ class WantedNoAiringsTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
 
 
+class FillerDailyTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = {"timezone": "America/New_York", "filler_enabled": True,
+                    "filler_channels": [{"channel_id": "c1", "show": "Everybody Loves Raymond"}]}
+        self.saved = []
+        self.pushes = []
+        self.patches = [
+            mock.patch.object(server, "load_config", side_effect=lambda: dict(self.cfg)),
+            mock.patch.object(server, "save_config", side_effect=lambda c: (self.saved.append(c), self.cfg.update(c))),
+            mock.patch.object(server, "_send_phone_push", side_effect=lambda t, m, c=None, opener=None: self.pushes.append((t, m)) or True),
+            mock.patch.object(server, "_write_filler_daily"),
+            mock.patch.object(server, "_read_filler_daily", return_value={}),
+        ]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_complete_show_is_taken_off_the_list_capture_switches_off_and_the_owner_is_told(self):
+        done = server._filler_finish_completed_shows({"Everybody Loves Raymond": {"total": 210, "have": 210, "missing": 0}})
+        self.assertEqual(done, ["Everybody Loves Raymond"])
+        self.assertEqual(self.cfg["filler_channels"], [])
+        self.assertFalse(self.cfg["filler_enabled"])
+        self.assertIn("complete", self.pushes[0][0])
+
+    def test_an_incomplete_or_unreadable_show_is_left_running(self):
+        for result in ({"total": 210, "have": 209, "missing": 1}, {"error": "Plex TV is not mounted."}, {"total": 0, "missing": 0}):
+            self.assertEqual(server._filler_finish_completed_shows({"Everybody Loves Raymond": result}), [])
+        self.assertTrue(self.cfg["filler_enabled"])
+        self.assertEqual(len(self.cfg["filler_channels"]), 1)
+        self.assertEqual(self.pushes, [])
+
+    def test_another_chosen_show_keeps_capture_on(self):
+        self.cfg["filler_channels"].append({"channel_id": "c2", "show": "The Andy Griffith Show"})
+        server._filler_finish_completed_shows({"Everybody Loves Raymond": {"total": 5, "have": 5, "missing": 0},
+                                               "The Andy Griffith Show": {"total": 9, "have": 3, "missing": 6}})
+        self.assertEqual([c["show"] for c in self.cfg["filler_channels"]], ["The Andy Griffith Show"])
+        self.assertTrue(self.cfg["filler_enabled"])
+
+    def test_status_text_names_the_day_and_each_show(self):
+        report = {"totals": {"captures": 2, "seconds": 7200, "episodes": 8, "new": 5, "already": 2, "held": 1,
+                             "interrupted": 1, "failed": 0}}
+        text = server._filler_daily_status_text(now=0, report=report, completeness=[
+            {"show": "Everybody Loves Raymond", "have": 150, "total": 210, "percent": 71.4, "recent_week": 7, "missing": 60}])
+        self.assertIn("2 capture(s)", text)
+        self.assertIn("5 new in Plex", text)
+        self.assertIn("1 capture(s) were cut off", text)
+        self.assertIn("150 of 210", text)
+
+    def test_status_is_sent_once_a_day_after_the_hour(self):
+        morning = server.datetime(2026, 12, 12, 9, 0)
+        self.assertTrue(server._filler_daily_send_due(morning, "2026-12-11", 8))
+        self.assertFalse(server._filler_daily_send_due(morning, "2026-12-12", 8))
+        self.assertFalse(server._filler_daily_send_due(server.datetime(2026, 12, 12, 7, 0), "2026-12-11", 8))
+
+    def test_no_topic_means_no_push_and_a_topic_is_cleaned(self):
+        for p in self.patches:
+            p.stop()
+        self.assertFalse(server._send_phone_push("t", "m", {}))
+        seen = {}
+
+        class Reply:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def opener(req, timeout=0):
+            seen["url"], seen["body"] = req.full_url, req.data
+            return Reply()
+        self.assertTrue(server._send_phone_push("Raymond is complete", "done", {"ntfy_topic": "my topic/../x"}, opener=opener))
+        self.assertEqual(seen["url"], "https://ntfy.sh/mytopicx")
+        for p in self.patches:
+            p.start()
+
+
 class FailurePatternsTests(unittest.TestCase):
     NOW = 1_800_000_000.0
 
