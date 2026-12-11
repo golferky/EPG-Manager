@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261211c"
+VERSION = "v20261211d"
 
 app = Flask(__name__)
 
@@ -12714,6 +12714,77 @@ def _plan_capture_items(day_start, day_end, show_all=False, now=None):
     return out
 
 
+def _cancelled_by_you(now=None, db_path=None):
+    """Bookings you cancelled by hand whose airing has not ended yet (newest airing last), for the Planner's Restore list."""
+    now = time.time() if now is None else now
+    conn = sqlite3.connect(db_path or _guide_db_path(), timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute("SELECT rec_id,title,channel,start_ts,stop_ts,stream_provider,season_num,episode_num "
+                            "FROM recordings WHERE status='cancelled' AND failure_reason='Cancelled by user' AND stop_ts>? "
+                            "ORDER BY start_ts", (now,)).fetchall()
+    finally:
+        conn.close()
+    return [{'id': r['rec_id'], 'title': r['title'], 'channel': r['channel'], 'start_ts': r['start_ts'],
+             'stop_ts': r['stop_ts'], 'provider': r['stream_provider'] or 'primestreams',
+             'season': r['season_num'], 'episode': r['episode_num']} for r in rows]
+
+
+def _restore_cancelled(rec_id, now=None):
+    """Put a booking you cancelled back in the queue.  Only an airing still to come that nothing else now needs the
+    connection for.  Returns (ok, message)."""
+    now = time.time() if now is None else now
+    row = _plan_booking(rec_id)
+    if not row:
+        return False, 'Recording not found'
+    if _rec_status_base(row['status']) != 'cancelled':
+        return False, 'That booking is not cancelled'
+    if float(row['stop_ts'] or 0) <= now:
+        return False, 'That airing is over'
+    provider = row.get('stream_provider') or 'primestreams'
+    if provider == 'primestreams':
+        other = _primestreams_conflict(row['start_ts'], row['stop_ts'], exclude_rec_id=rec_id)
+        if other:
+            name = other['title'] if not isinstance(other, tuple) else other[0]
+            return False, f'PrimeStreams is booked then for {name}; cancel or move that one first'
+    else:
+        try:
+            conn = sqlite3.connect(_guide_db_path(), timeout=5)
+            clash = conn.execute("SELECT title FROM recordings WHERE rec_id!=? AND COALESCE(stream_provider,'primestreams')='eaglecast' "
+                                 "AND status IN ('queued','scheduled','agent_claimed','preflight','waiting','recording') "
+                                 "AND start_ts<? AND stop_ts>?", (rec_id, float(row['stop_ts']) + CONNECTION_HANDOVER_SECONDS,
+                                                                   float(row['start_ts']) - CONNECTION_HANDOVER_SECONDS)).fetchone()
+            conn.close()
+        except sqlite3.Error:
+            clash = None
+        if clash:
+            return False, f'Eaglecast is booked then for {clash[0]}; cancel or move that one first'
+    with _rec_lock:
+        mem = _recs.get(rec_id)
+        if mem is not None:
+            mem['status'] = 'queued'
+        event = _rec_cancel_events.get(rec_id)
+        if event is not None:
+            event.clear()
+    _db_update_rec_status(rec_id, 'queued', '')
+    return True, 'Restored'
+
+
+@app.route('/epg-web/api/cancelled-bookings')
+def api_cancelled_bookings():
+    try:
+        return jsonify({'ok': True, 'items': _cancelled_by_you()})
+    except sqlite3.Error as exc:
+        return jsonify({'ok': False, 'error': str(exc)}), 503
+
+
+@app.route('/epg-web/api/recording-restore', methods=['POST'])
+def api_recording_restore():
+    """Undo a Cancel: ``{"id": rec_id}`` puts the booking you cancelled back in the queue."""
+    ok, message = _restore_cancelled(str((request.json or {}).get('id') or ''))
+    return jsonify({'ok': ok, 'message': message}), (200 if ok else 409)
+
+
 def _plan_booking(rec_id):
     """One recording row as a dict, or None."""
     try:
@@ -14204,6 +14275,7 @@ tr:hover td{background:#141414;}
       <span id="planner-note" style="font-size:12px;color:#64748b;"></span>
     </div>
     <div id="planner-grid" style="overflow-x:auto;"></div>
+    <div id="planner-cancelled" style="margin-top:12px;"></div>
     <div id="planner-detail" style="display:none;margin-top:12px;padding:12px;background:#141414;border:1px solid #2d2d2d;border-radius:8px;font-size:13px;"></div>
     <div style="font-size:11px;color:#64748b;margin-top:10px;">
       Each row is one streaming connection. Gold = film, blue = episode or other; green = recording now, grey = done, red = failed.
@@ -15337,8 +15409,33 @@ async function fixOverlapsNow(btn) {
   loadOverlapStatus();
   loadPlanner();
 }
+async function loadCancelledByYou() {
+  const box = document.getElementById('planner-cancelled');
+  if (!box) return;
+  try {
+    const d = await (await fetch('/epg-web/api/cancelled-bookings')).json();
+    const items = d.items || [];
+    if (!items.length) { box.innerHTML = ''; return; }
+    let h = '<div style="font-size:12px;color:#94a3b8;margin-bottom:4px;">Cancelled by you (airings still to come). Restore puts one back in the queue.</div>';
+    items.forEach(it => {
+      const when = new Date(it.start_ts * 1000).toLocaleString([], {weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'});
+      const ep = (it.season != null && it.episode != null) ? ' S' + it.season + 'E' + it.episode : '';
+      h += '<div style="display:flex;gap:10px;align-items:center;padding:4px 0;border-top:1px solid #1f1f1f;font-size:12px;">'
+        + '<span style="flex:1;color:#cbd5e1;"><b>' + esc(it.title) + '</b>' + esc(ep) + ' · ' + esc(it.channel) + ' · ' + esc(when) + '</span>'
+        + '<button class="btn btn-sm" data-restore="' + esc(it.id) + '" onclick="restoreCancelled(this.dataset.restore, this)">↩ Restore</button></div>';
+    });
+    box.innerHTML = h;
+  } catch (e) { box.innerHTML = ''; }
+}
+async function restoreCancelled(id, btn) {
+  btn.disabled = true;
+  const r = await plannerCall('/epg-web/api/recording-restore', {id: id});
+  if (!r.ok) { btn.disabled = false; alert(r.message || 'Could not restore it'); return; }
+  loadPlanner();
+}
 async function loadPlanner() {
   loadOverlapStatus();
+  loadCancelledByYou();
   const box = document.getElementById('planner-grid');
   box.innerHTML = '<div class="empty">Loading…</div>';
   try {

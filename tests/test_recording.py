@@ -1021,7 +1021,7 @@ class OverlapStatusInThePlannerTests(unittest.TestCase):
         pane = html.split('id="pane-planner"')[1].split('id="pane-storage"')[0]
         self.assertIn('id="overlap-status-text"', pane)
         self.assertIn("Check now", pane)
-        self.assertIn("loadOverlapStatus();\n  const box = document.getElementById('planner-grid');", html)
+        self.assertIn("loadOverlapStatus();\n  loadCancelledByYou();\n  const box = document.getElementById('planner-grid');", html)
 
 
 class GuideTabSectionsCollapseTests(unittest.TestCase):
@@ -7666,6 +7666,48 @@ class WantedNoAiringsTests(unittest.TestCase):
         """) % js
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True)
         self.assertEqual(out.returncode, 0, out.stderr)
+
+
+class RestoreCancelledTests(unittest.TestCase):
+    def setUp(self):
+        server._init_recordings_table()
+        self.conn = sqlite3.connect(server._guide_db_path())
+        self.conn.execute("DELETE FROM recordings")
+        self.now = time.time()
+
+    def tearDown(self):
+        self.conn.execute("DELETE FROM recordings")
+        self.conn.commit()
+        self.conn.close()
+
+    def _add(self, rec_id, status="cancelled", reason="Cancelled by user", start=3600, provider="primestreams", title="The Wire"):
+        self.conn.execute("INSERT INTO recordings (rec_id,title,channel,start_ts,stop_ts,status,failure_reason,stream_provider) "
+                          "VALUES (?,?,?,?,?,?,?,?)",
+                          (rec_id, title, "HBO", self.now + start, self.now + start + 3600, status, reason, provider))
+        self.conn.commit()
+
+    def test_lists_only_future_bookings_you_cancelled(self):
+        self._add("a")
+        self._add("old", start=-7200)
+        self._add("fail", status="failed", reason="stream broke")
+        self.assertEqual([i["id"] for i in server._cancelled_by_you(self.now)], ["a"])
+
+    def test_restore_puts_it_back_in_the_queue(self):
+        self._add("a")
+        ok, _ = server._restore_cancelled("a", self.now)
+        self.assertTrue(ok)
+        self.assertEqual(self.conn.execute("SELECT status, failure_reason FROM recordings WHERE rec_id='a'").fetchone(), ("queued", ""))
+
+    def test_restore_refuses_an_airing_that_is_over_or_not_cancelled_or_clashing(self):
+        self._add("over", start=-7200)
+        self._add("live", status="queued", reason="")
+        self._add("a")
+        self.assertFalse(server._restore_cancelled("over", self.now)[0])
+        self.assertFalse(server._restore_cancelled("live", self.now)[0])
+        ok, message = server._restore_cancelled("a", self.now)       # "live" holds PrimeStreams at the same time
+        self.assertFalse(ok)
+        self.assertIn("PrimeStreams is booked", message)
+        self.assertEqual(self.conn.execute("SELECT status FROM recordings WHERE rec_id='a'").fetchone()[0], "cancelled")
 
 
 class FillerDailyTests(unittest.TestCase):
