@@ -7622,6 +7622,22 @@ class NoRebookingOfAnAttemptedAiringTests(unittest.TestCase):
             attempted.assert_not_called()
 
 
+class WantedAvoidChannelsTests(unittest.TestCase):
+    CFG = {"wanted_avoid_channels": {"The Man": ["cinemax"]}}
+
+    def test_only_the_named_title_and_channels_are_avoided(self):
+        self.assertTrue(server._wanted_avoided("The Man", "PH: Cinemax", self.CFG))
+        self.assertTrue(server._wanted_avoided("The Man (1972)", "Cinemax Classics", self.CFG))
+        self.assertTrue(server._wanted_avoided("the man", "CINEMAX ACTION", self.CFG))
+        self.assertFalse(server._wanted_avoided("The Man", "Starz Encore", self.CFG))
+        self.assertFalse(server._wanted_avoided("The Man in the Moon", "Cinemax", self.CFG))
+        self.assertFalse(server._wanted_avoided("Heat", "Cinemax", self.CFG))
+
+    def test_no_setting_means_nothing_is_avoided(self):
+        self.assertFalse(server._wanted_avoided("The Man", "Cinemax", {}))
+        self.assertFalse(server._wanted_avoided("The Man", "Cinemax", {"wanted_avoid_channels": "junk"}))
+
+
 class WantedNoAiringsTests(unittest.TestCase):
     def test_toolbar_has_the_filter_and_the_download_and_the_js_runs_in_node(self):
         import shutil as _sh, subprocess, textwrap
