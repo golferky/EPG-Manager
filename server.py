@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261211e"
+VERSION = "v20261211f"
 
 app = Flask(__name__)
 
@@ -18770,14 +18770,18 @@ async function loadSchedule() {
     </tr>`;
   });
   const olderHead = older.length
-    ? `<tr><td colspan="5" style="padding:8px 4px;border-top:1px solid #2d2d2d;"><button type="button" class="btn btn-ghost btn-sm" onclick="toggleOlderBookings()">${oldOpen ? '▾' : '▸'} Older bookings that never ran (${older.length})</button></td></tr>`
+    ? `<tr><td colspan="5" style="padding:8px 4px;border-top:1px solid #2d2d2d;"><button type="button" id="sched-old-toggle" class="btn btn-ghost btn-sm" data-label="Older bookings that never ran (${older.length})" onclick="toggleOlderBookings()">${oldOpen ? '▾' : '▸'} Older bookings that never ran (${older.length})</button></td></tr>`
     : '';
   rowsHtml.splice(recent.length, 0, olderHead);
   document.getElementById('sched-body').innerHTML = rowsHtml.join('');
 }
 function toggleOlderBookings() {
-  localStorage.setItem('epg_sched_old_open', localStorage.getItem('epg_sched_old_open') === '1' ? '0' : '1');
-  loadSchedule();
+  // Flip the folded rows at once (no refetch, so a slow reload can neither delay the click nor undo a second click).
+  const open = localStorage.getItem('epg_sched_old_open') !== '1';
+  localStorage.setItem('epg_sched_old_open', open ? '1' : '0');
+  document.querySelectorAll('tr.sched-old').forEach(row => { row.style.display = open ? '' : 'none'; });
+  const head = document.getElementById('sched-old-toggle');
+  if (head) head.textContent = (open ? '▾ ' : '▸ ') + head.getAttribute('data-label');
 }
 
 function filterSchedule() {
