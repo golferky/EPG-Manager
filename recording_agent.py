@@ -31,7 +31,7 @@ DEFAULT_RECORDING_TAIL_SECONDS = 45
 # Shown in the recorder's log when it connects.  Bump it with every change to the recorder,
 # the same way as the dashboard's VERSION: "v" + the date + a letter (a, b, c ...), the
 # letter starting again at "a" on a new day.
-AGENT_VERSION = "v20261209a"
+AGENT_VERSION = "v20261211a"
 TERMINAL_STATES = {
     'done', 'done_ts', 'cancelled', 'failed', 'error',
     'skipped_existing_better', 'skipped_too_short',
@@ -129,6 +129,13 @@ class AgentAPI:
         """An opening for a 24/7 capture, as the dashboard describes it, or None."""
         return self._request('POST', '/epg-web/api/agent/filler/next', {
             'agent_id': self.agent_id, 'agent_version': AGENT_VERSION}).get('capture')
+
+    def notices(self):
+        """The notices the dashboard has waiting to be sent to the owner's phone."""
+        return self._request('GET', '/epg-web/api/agent/notices').get('notices') or []
+
+    def notices_sent(self, ids):
+        return self._request('POST', '/epg-web/api/agent/notices/ack', {'ids': list(ids)})
 
     def filler_status(self, capture_id, size=None):
         payload = {'agent_id': self.agent_id}
@@ -2005,6 +2012,55 @@ def wait_for_dashboard(api, sleep=time.sleep, log=None):
         sleep(STARTUP_RETRY_SECONDS)
 
 
+NOTICE_POLL_SECONDS = 60
+IMESSAGE_SCRIPT = (
+    'on run argv\n'
+    '  set theTo to item 1 of argv\n'
+    '  set theText to item 2 of argv\n'
+    '  tell application "Messages"\n'
+    '    set theService to 1st account whose service type = iMessage\n'
+    '    set theBuddy to participant theTo of theService\n'
+    '    send theText to theBuddy\n'
+    '  end tell\n'
+    'end run\n')
+
+
+def send_imessage(to, text, runner=subprocess.run):
+    """Send ``text`` as an iMessage to ``to`` (a phone number or Apple ID email) through the Messages app on this Mac.
+    The recipient and text are handed to AppleScript as arguments, never pasted into the script.  Returns (ok, error)."""
+    try:
+        done = runner(['osascript', '-e', IMESSAGE_SCRIPT, str(to), str(text)], capture_output=True, text=True, timeout=30,
+                      stdin=subprocess.DEVNULL)
+    except Exception as exc:                       # no osascript, a hang, a permission wall
+        return False, str(exc)[:200]
+    if done.returncode != 0:
+        return False, (done.stderr or done.stdout or f'osascript exited {done.returncode}').strip()[:200]
+    return True, ''
+
+
+def deliver_notices(api, cfg, runner=subprocess.run):
+    """Send every notice the dashboard has waiting to the owner's phone as an iMessage, and tell the dashboard which went.
+
+    Needs ``imessage_to`` in the recorder's config (a phone number or Apple ID email); without it nothing is taken, so the
+    notices wait.  A notice that fails to send stays queued and is tried again next time.  Returns how many were sent."""
+    to = str(cfg.get('imessage_to') or '').strip()
+    if not to:
+        return 0
+    sent = []
+    for item in api.notices():
+        text = (str(item.get('title') or '') + chr(10) + str(item.get('text') or '')).strip()
+        ok, error = send_imessage(to, text, runner)
+        if ok:
+            sent.append(item.get('id'))
+        else:
+            print(f'[notify] could not send an iMessage: {error}', file=sys.stderr, flush=True)
+            break                                  # the same problem would stop the rest: try again next time
+    if sent:
+        api.notices_sent(sent)
+        print(f'[notify] sent {len(sent)} iMessage(s)', flush=True)
+    return len(sent)
+
+
 def run_agent(cfg, once=False):
     api = AgentAPI(cfg)
     health = api.health() if once else wait_for_dashboard(api)
@@ -2014,6 +2070,7 @@ def run_agent(cfg, once=False):
     active = {}
     filler_worker, filler_asked = None, 0.0
     recovery_worker, recovery_asked = None, 0.0
+    notices_asked = 0.0
     adopted, paused_polls = False, 0
 
     def adopt_now():
@@ -2051,6 +2108,12 @@ def run_agent(cfg, once=False):
                 if not job:
                     break
                 start_job_once(api, job, cfg, active)
+            if not once and time.time() - notices_asked >= NOTICE_POLL_SECONDS:
+                notices_asked = time.time()
+                try:
+                    deliver_notices(api, cfg)
+                except Exception as exc:               # a notice problem never stops a recording
+                    print(f'[notify] {exc}', file=sys.stderr, flush=True)
             if not once and (recovery_worker is None or not recovery_worker.is_alive()) \
                     and time.time() - recovery_asked >= FILLER_RECOVER_SECONDS:
                 recovery_asked = time.time()

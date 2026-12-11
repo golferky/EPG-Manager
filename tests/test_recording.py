@@ -7668,6 +7668,39 @@ class WantedNoAiringsTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
 
 
+class NoticeQueueTests(unittest.TestCase):
+    def setUp(self):
+        path = os.path.join(server.BASE_DIR, server.NOTICES_FILE)
+        if os.path.exists(path):
+            os.remove(path)
+        self.client = server.app.test_client()
+        self.auth = {"Authorization": "Bearer tok"}
+        patcher = mock.patch.object(server, "_agent_authorized", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_queued_notices_are_listed_for_the_recorder_and_removed_when_it_confirms_them(self):
+        a = server._queue_notice("24/7 capture status", "178 of 210", now=1000)
+        b = server._queue_notice("Raymond is complete", "all in Plex", now=1001)
+        listed = self.client.get("/epg-web/api/agent/notices", headers=self.auth).get_json()["notices"]
+        self.assertEqual([n["id"] for n in listed], [a, b])
+        self.client.post("/epg-web/api/agent/notices/ack", json={"ids": [a]}, headers=self.auth)
+        left = self.client.get("/epg-web/api/agent/notices", headers=self.auth).get_json()["notices"]
+        self.assertEqual([n["id"] for n in left], [b])
+
+    def test_the_queue_keeps_only_the_latest_fifty(self):
+        for i in range(60):
+            server._queue_notice("t", str(i), now=2000 + i)
+        items = server._read_notices()
+        self.assertEqual(len(items), 50)
+        self.assertEqual(items[-1]["text"], "59")
+
+    def test_notify_queues_for_the_recorder_even_with_no_ntfy_topic(self):
+        with mock.patch.object(server, "load_config", return_value={}):
+            server._notify("Raymond is complete", "all in Plex", {})
+        self.assertEqual(server._read_notices()[-1]["title"], "Raymond is complete")
+
+
 class RestoreCancelledTests(unittest.TestCase):
     def setUp(self):
         server._init_recordings_table()

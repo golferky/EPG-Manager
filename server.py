@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261211f"
+VERSION = "v20261211g"
 
 app = Flask(__name__)
 
@@ -5592,6 +5592,64 @@ def _write_filler_daily(state):
         print(f'[filler-daily] could not save its memory: {exc}')
 
 
+NOTICES_FILE = 'notices.json'
+_notices_lock = threading.Lock()
+
+
+def _read_notices():
+    try:
+        with open(os.path.join(BASE_DIR, NOTICES_FILE), encoding='utf-8') as handle:
+            data = json.load(handle)
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _write_notices(items):
+    try:
+        with open(os.path.join(BASE_DIR, NOTICES_FILE), 'w', encoding='utf-8') as handle:
+            json.dump(items, handle)
+    except OSError as exc:
+        print(f'[notices] could not save the queue: {exc}')
+
+
+def _queue_notice(title, text, now=None):
+    """Leave a plain notice for the recorder on the Mac mini, which sends it to the owner's phone as an iMessage.  The queue is
+    a file (so a deploy does not lose it), at most 50 long; the recorder takes them and confirms each one it sent."""
+    with _notices_lock:
+        items = _read_notices()
+        nid = str(int((time.time() if now is None else now) * 1000)) + '-' + str(len(items))
+        items.append({'id': nid, 'title': str(title)[:80], 'text': str(text)[:1000]})
+        _write_notices(items[-50:])
+    return nid
+
+
+def _notify(title, text, cfg=None):
+    """Tell the owner: queue it for the recorder's iMessage and, when an ntfy topic is set, send that too."""
+    _queue_notice(title, text)
+    return _send_phone_push(title, text, cfg)
+
+
+@app.route('/epg-web/api/agent/notices', methods=['GET'])
+def api_agent_notices():
+    """The notices waiting for the recorder to send."""
+    if not _agent_authorized():
+        return _agent_auth_failure()
+    with _notices_lock:
+        return jsonify({'ok': True, 'notices': _read_notices()})
+
+
+@app.route('/epg-web/api/agent/notices/ack', methods=['POST'])
+def api_agent_notices_ack():
+    """The recorder confirms which notices it sent: ``{"ids": [...]}``; those are removed from the queue."""
+    if not _agent_authorized():
+        return _agent_auth_failure()
+    sent = {str(i) for i in ((request.json or {}).get('ids') or [])}
+    with _notices_lock:
+        _write_notices([n for n in _read_notices() if str(n.get('id')) not in sent])
+    return jsonify({'ok': True})
+
+
 def _send_phone_push(title, message, cfg=None, opener=None):
     """Send a plain notice through ntfy.  Returns True when it was sent; False (never an error) when no topic is set or the
     send failed.  Only the title and the message text are sent: never an address, login or key."""
@@ -5661,8 +5719,8 @@ def _filler_finish_completed_shows(results=None):
     for show in done:
         state['completed'][show] = day
         print(f'[filler-daily] {show} is complete in Plex; taken off the 24/7 list')
-        _send_phone_push(f'{show} is complete',
-                         f'Every episode of {show} is now in Plex. 24/7 capture for it has been turned off.', cfg)
+        _notify(f'{show} is complete',
+                f'Every episode of {show} is now in Plex. 24/7 capture for it has been turned off.', cfg)
     _write_filler_daily(state)
     return done
 
@@ -5684,7 +5742,7 @@ def _filler_daily_loop():
                 state = _read_filler_daily()
                 state.update({'status_date': now_local.date().isoformat(), 'status_text': text})
                 _write_filler_daily(state)
-                _send_phone_push('24/7 capture status', text, cfg)
+                _notify('24/7 capture status', text, cfg)
         except Exception as exc:
             print(f'[filler-daily] error: {exc}')
         time.sleep(FILLER_DAILY_CHECK_SECONDS)
@@ -5701,7 +5759,8 @@ def api_filler_daily_status():
         out['completed_now'] = _filler_finish_completed_shows()
     text = _filler_daily_status_text()
     if body.get('send'):
-        out['sent'] = _send_phone_push('24/7 capture status', text)
+        out['sent'] = _notify('24/7 capture status', text)
+        out['queued_for_imessage'] = True
     state = _read_filler_daily()
     return jsonify(dict(ok=True, text=text, completed=state.get('completed', {}),
                         push_configured=bool(re.sub(r'[^A-Za-z0-9_-]', '', str(load_config().get('ntfy_topic') or ''))), **out))
