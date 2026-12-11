@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261211d"
+VERSION = "v20261211e"
 
 app = Flask(__name__)
 
@@ -18726,9 +18726,22 @@ async function loadSchedule() {
   }
   tbl.style.display='table'; emp.style.display='none';
 
-  window._scheduleRows = sched;
-  document.getElementById('sched-body').innerHTML = sched.map((r,i) => {
-    const s = (r.status||'').toLowerCase();
+  // Bookings that never ran and are more than a day old are history: kept, but folded away under their own heading.
+  const neverRan = r => {
+    const st = (r.status || '').toLowerCase();
+    const t0 = r.start_time ? new Date(r.start_time).getTime() : 0;
+    const past = t0 > 0 && t0 < now;
+    const stale = !r._mem && st === 'recording' && past;
+    const missed = (st === 'scheduled' || st === 'to_record' || st === 'queued') && past;
+    return (stale || missed) && t0 < now - 86400000;
+  };
+  const recent = sched.filter(r => !neverRan(r));
+  const older = sched.filter(r => neverRan(r));
+  const ordered = recent.concat(older);
+  const oldOpen = localStorage.getItem('epg_sched_old_open') === '1';
+  window._scheduleRows = ordered;
+  const rowsHtml = ordered.map((r,i) => {
+    const s = (r.status || '').toLowerCase();
     const isFailed  = s === 'failed' || s === 'timeout' || s === 'error';
     const startMs   = r.start_time ? new Date(r.start_time).getTime() : 0;
     const isPast    = startMs > 0 && startMs < now;
@@ -18741,7 +18754,8 @@ async function loadSchedule() {
     const rawLabel  = (r.status||'').replace(/_/g,' ').toUpperCase();
     const label     = isMissed ? 'MISSED' : isStale ? 'STALE' : isSkipped ? rawLabel : rawLabel;
     const overtime  = Number(r.overtime_cushion_seconds || 0);
-    return `<tr>
+    const rowOlder = i >= recent.length;
+    return `<tr${rowOlder ? ' class="sched-old"' + (oldOpen ? '' : ' style="display:none;"') : ''}>
       <td class="title-cell"><button type="button" onclick="openScheduledRecording(window._scheduleRows[${i}])" title="Open programme details" style="padding:0;border:0;background:none;color:#e2e8f0;font:inherit;font-weight:inherit;cursor:pointer;text-align:left;text-decoration:underline;text-decoration-color:#334155;text-underline-offset:3px;">${esc(r.title)}</button>
         ${r.episode_title?`<br><span style="font-size:11px;color:#555;">S${r.season_number||'?'}E${r.episode_number||'?'} ${esc(r.episode_title)}</span>`:''}
       </td>
@@ -18754,7 +18768,16 @@ async function loadSchedule() {
           'recording','awaiting_transfer','transferring'].includes(s)) ? `<button class="btn btn-danger btn-sm" style="margin-left:6px;font-size:11px;" onclick="cancelRec('${r._id}',true)">✕ Cancel</button>` : ''}
       </td>
     </tr>`;
-  }).join('');
+  });
+  const olderHead = older.length
+    ? `<tr><td colspan="5" style="padding:8px 4px;border-top:1px solid #2d2d2d;"><button type="button" class="btn btn-ghost btn-sm" onclick="toggleOlderBookings()">${oldOpen ? '▾' : '▸'} Older bookings that never ran (${older.length})</button></td></tr>`
+    : '';
+  rowsHtml.splice(recent.length, 0, olderHead);
+  document.getElementById('sched-body').innerHTML = rowsHtml.join('');
+}
+function toggleOlderBookings() {
+  localStorage.setItem('epg_sched_old_open', localStorage.getItem('epg_sched_old_open') === '1' ? '0' : '1');
+  loadSchedule();
 }
 
 function filterSchedule() {
