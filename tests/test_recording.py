@@ -7791,6 +7791,19 @@ class FillerDailyTests(unittest.TestCase):
         self.assertIn("1 capture(s) were cut off", text)
         self.assertIn("150 of 210", text)
 
+    def test_status_names_the_episodes_filed_and_held(self):
+        report = {"totals": {"captures": 2, "seconds": 3600, "episodes": 3, "new": 2, "already": 0, "held": 1,
+                             "interrupted": 0, "failed": 0},
+                  "captures": [
+                      {"episode_list": [{"code": "S06E04", "title": "Ping Pong", "state": "filed"}]},
+                      {"episode_list": [{"code": "S02E01", "title": "Lucky Suit", "state": "filed"},
+                                        {"code": "", "title": "", "state": "held"},
+                                        {"code": "S01E09", "title": "Dupe", "state": "already"}]}]}
+        text = server._filler_daily_status_text(now=0, report=report, completeness=[])
+        self.assertIn("New in Plex: S02E01 Lucky Suit, S06E04 Ping Pong.", text)    # oldest capture first, newest list order reversed
+        self.assertIn("Held for a look: an episode.", text)
+        self.assertNotIn("Dupe", text)
+
     def test_status_is_sent_once_a_day_after_the_hour(self):
         morning = server.datetime(2026, 12, 12, 9, 0)
         self.assertTrue(server._filler_daily_send_due(morning, "2026-12-11", 8))

@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261211g"
+VERSION = "v20261211h"
 
 app = Flask(__name__)
 
@@ -5682,6 +5682,19 @@ def _filler_daily_status_text(now=None, report=None, completeness=None):
         problems = totals['interrupted'] + totals['failed']
         if problems:
             lines.append(f'{problems} capture(s) were cut off or failed.')
+        filed = []
+        held = []
+        for capture in reversed(report.get('captures') or []):             # oldest first
+            for ep in capture.get('episode_list') or []:
+                label = (str(ep.get('code') or '') + ' ' + str(ep.get('title') or '')).strip() or 'an episode'
+                if ep.get('state') == 'filed':
+                    filed.append(label)
+                elif ep.get('state') == 'held':
+                    held.append(label)
+        if filed:
+            lines.append('New in Plex: ' + ', '.join(filed[:12]) + (f' and {len(filed) - 12} more' if len(filed) > 12 else '') + '.')
+        if held:
+            lines.append('Held for a look: ' + ', '.join(held[:8]) + (f' and {len(held) - 8} more' if len(held) > 8 else '') + '.')
     else:
         lines.append('Last 24 hours: no 24/7 capture ran.')
     results = completeness if completeness is not None else [
