@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261210f"
+VERSION = "v20261211a"
 
 app = Flask(__name__)
 
@@ -331,6 +331,30 @@ def _is_rerecord_channel(name):
     second copy from an ad-supported or foreign channel is not wanted.
     """
     return _is_commercial_free_channel(name) and not _is_foreign_recording_feed(name)
+
+
+def _wanted_avoided(title, channel, cfg=None):
+    """True when the owner asked never to record this Wanted film from this channel.
+
+    The setting is ``wanted_avoid_channels`` in the dashboard config: {"The Man": ["cinemax"]} means no airing of
+    The Man on a channel whose name contains "cinemax" (any case) is booked by the Wanted pass or a re-record search.
+    Only the titles and channels named are affected; a booking pressed by hand is never refused by it.
+    """
+    cfg = load_config() if cfg is None else cfg
+    table = cfg.get('wanted_avoid_channels') or {}
+    if not isinstance(table, dict) or not table:
+        return False
+    plain = re.sub(r'\s*\(\d{4}\)\s*$', '', str(title or '')).strip()
+    key = fold_title(plain)
+    name = str(channel or '').lower()
+    for listed, words in table.items():
+        if fold_title(re.sub(r'\s*\(\d{4}\)\s*$', '', str(listed or '')).strip()) != key:
+            continue
+        for word in (words if isinstance(words, list) else [words]):
+            word = str(word or '').strip().lower()
+            if word and word in name:
+                return True
+    return False
 
 
 def _is_premium_movie_channel(name):
@@ -7976,6 +8000,8 @@ def _best_incomplete_rerecord(title, expected_seconds):
         if films_only_clean and not _is_rerecord_channel(channel):
             skipped_ads += 1
             continue
+        if _wanted_avoided(title, channel, cfg):
+            continue
         if (_is_foreign_recording_feed(channel)
                 or _is_automatic_recording_quarantined_channel(channel)):
             continue
@@ -8499,6 +8525,7 @@ def _auto_record_wanted_movies(max_new=60):
             if (_rec_status_base(r.get('status')) in ('queued', 'scheduled')
                     and float(r.get('start_ts') or 0) > now + AUTO_WANTED_REPLACE_MIN_LEAD_SECONDS
                     and (not _is_rerecord_channel(r.get('channel'))
+                         or _wanted_avoided(r.get('title'), r.get('channel'), cfg)
                          or _is_bad_channel(cfg, r.get('channel_id'), r.get('channel'))
                          or _channel_history_warning(r.get('channel_id'), reliability))):
                 replaceable.setdefault(fold_title(plain(r.get('title', ''))), (rec_id, r))
@@ -8527,7 +8554,9 @@ def _auto_record_wanted_movies(max_new=60):
                 warning = _channel_history_warning(row['channel_id'], reliability)
                 why = None
                 aired_ts = datetime.strptime(row['start_utc'], '%Y%m%d%H%M%S').replace(tzinfo=timezone.utc).timestamp()
-                if (str(row['channel_id']), int(aired_ts)) in user_cancelled:
+                if _wanted_avoided(w['title'], channel, cfg):
+                    why = f'you asked not to record this film from {channel}'
+                elif (str(row['channel_id']), int(aired_ts)) in user_cancelled:
                     why = f'you cancelled the recording of this airing on {channel}'
                 elif _is_automatic_recording_quarantined_channel(channel):
                     why = f'{channel} is excluded from automatic recording'
