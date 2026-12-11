@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261211b"
+VERSION = "v20261211d"
 
 app = Flask(__name__)
 
@@ -3456,7 +3456,7 @@ def api_disk_growth():
 def api_get_config():
     cfg = load_config()
     secret_keys = ('sd_pass', 'epg_pass', 'omdb_key', 'tmdb_key',
-                   'recording_agent_token')
+                   'recording_agent_token', 'ntfy_topic')
     safe = {key: value for key, value in cfg.items() if key not in secret_keys}
     safe['secrets_configured'] = {
         key: bool(cfg.get(key)) for key in secret_keys
@@ -5563,6 +5563,148 @@ def api_series_completeness():
             continue
         shows.append(result)
     return jsonify({'ok': True, 'shows': shows})
+
+
+# ── Daily 24/7 status and "series complete" notice ───────────────────────────
+# Once a day the dashboard summarises the last 24 hours of 24/7 capture and how complete each chosen show is, and every
+# ten minutes it checks whether a chosen show has every episode in Plex.  A complete show is taken off the 24/7 list (and
+# capture is switched off when nothing is left) and the owner is told.  The phone notice goes through ntfy (the setting
+# `ntfy_topic`, a private name the owner also types into the ntfy app; `ntfy_server` defaults to https://ntfy.sh); with no
+# topic set nothing is sent and the text is still kept for GET /epg-web/api/filler/daily-status.
+FILLER_DAILY_FILE = 'filler_daily.json'
+FILLER_DAILY_CHECK_SECONDS = 600
+
+
+def _read_filler_daily():
+    try:
+        with open(os.path.join(BASE_DIR, FILLER_DAILY_FILE), encoding='utf-8') as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_filler_daily(state):
+    try:
+        with open(os.path.join(BASE_DIR, FILLER_DAILY_FILE), 'w', encoding='utf-8') as handle:
+            json.dump(state, handle)
+    except OSError as exc:
+        print(f'[filler-daily] could not save its memory: {exc}')
+
+
+def _send_phone_push(title, message, cfg=None, opener=None):
+    """Send a plain notice through ntfy.  Returns True when it was sent; False (never an error) when no topic is set or the
+    send failed.  Only the title and the message text are sent: never an address, login or key."""
+    cfg = cfg if cfg is not None else load_config()
+    topic = re.sub(r'[^A-Za-z0-9_-]', '', str(cfg.get('ntfy_topic') or ''))
+    if not topic:
+        return False
+    server = str(cfg.get('ntfy_server') or 'https://ntfy.sh').rstrip('/')
+    try:
+        from urllib import request as urlreq
+        req = urlreq.Request(f'{server}/{topic}', data=str(message).encode('utf-8'), method='POST',
+                             headers={'Title': re.sub(r'[^\x20-\x7e]', '', str(title))[:80] or 'EPG Manager'})
+        with (opener or urlreq.urlopen)(req, timeout=15) as reply:
+            return 200 <= getattr(reply, 'status', 200) < 300
+    except Exception as exc:
+        print(f'[filler-daily] push failed: {exc}')
+        return False
+
+
+def _filler_daily_status_text(now=None, report=None, completeness=None):
+    """The daily status in a few plain lines: what the last 24 hours captured and how complete each chosen show is."""
+    now = time.time() if now is None else now
+    report = report if report is not None else _capture_report(days=1, now=now)
+    totals = report['totals']
+    lines = []
+    if totals['captures']:
+        lines.append(f"Last 24 hours: {totals['captures']} capture(s), {totals['seconds'] / 3600.0:.1f} h, "
+                     f"{totals['episodes']} episode(s) cut: {totals['new']} new in Plex, {totals['already']} already had, "
+                     f"{totals['held']} held for a look.")
+        problems = totals['interrupted'] + totals['failed']
+        if problems:
+            lines.append(f'{problems} capture(s) were cut off or failed.')
+    else:
+        lines.append('Last 24 hours: no 24/7 capture ran.')
+    results = completeness if completeness is not None else [
+        _series_completeness(name) for name in _completeness_shows()
+        if name in {str(c.get('show') or '').strip() for c in _filler_config()['filler_channels'] if not c.get('film')}]
+    for item in results:
+        if item.get('error'):
+            lines.append(f"{item.get('show')}: could not check ({item['error']})")
+        else:
+            lines.append(f"{item['show']}: {item['have']} of {item['total']} episodes in Plex ({item['percent']}%), "
+                         f"{item['recent_week']} new this week, {item['missing']} missing.")
+    return ' '.join(lines) if len(lines) == 1 else chr(10).join(lines)
+
+
+def _filler_finish_completed_shows(results=None):
+    """Take every chosen show whose episodes are all in Plex off the 24/7 list and tell the owner.  Returns the show names."""
+    cfg = load_config()
+    channels = [c for c in (cfg.get('filler_channels') or []) if isinstance(c, dict)]
+    done = []
+    for show in sorted({str(c.get('show') or '').strip() for c in channels if c.get('channel_id') and not c.get('film')} - {''}):
+        result = (results or {}).get(show) if results is not None else _series_completeness(show)
+        if not result or result.get('error') or not result.get('total') or result.get('missing'):
+            continue
+        done.append(show)
+    if not done:
+        return []
+    kept = [c for c in channels if str(c.get('show') or '').strip() not in done]
+    cfg['filler_channels'] = kept
+    if not [c for c in kept if c.get('channel_id')]:
+        cfg['filler_enabled'] = False
+    save_config(cfg)
+    state = _read_filler_daily()
+    state.setdefault('completed', {})
+    day = datetime.now(ZoneInfo(cfg.get('timezone', 'America/New_York'))).date().isoformat()
+    for show in done:
+        state['completed'][show] = day
+        print(f'[filler-daily] {show} is complete in Plex; taken off the 24/7 list')
+        _send_phone_push(f'{show} is complete',
+                         f'Every episode of {show} is now in Plex. 24/7 capture for it has been turned off.', cfg)
+    _write_filler_daily(state)
+    return done
+
+
+def _filler_daily_send_due(now_local, last_date, hour):
+    return bool(last_date != now_local.date().isoformat() and now_local.hour >= hour)
+
+
+def _filler_daily_loop():
+    time.sleep(240)
+    while True:
+        try:
+            _filler_finish_completed_shows()
+            cfg = load_config()
+            now_local = datetime.now(ZoneInfo(cfg.get('timezone', 'America/New_York')))
+            state = _read_filler_daily()
+            if _filler_daily_send_due(now_local, state.get('status_date', ''), int(cfg.get('filler_status_hour', 8))):
+                text = _filler_daily_status_text()
+                state = _read_filler_daily()
+                state.update({'status_date': now_local.date().isoformat(), 'status_text': text})
+                _write_filler_daily(state)
+                _send_phone_push('24/7 capture status', text, cfg)
+        except Exception as exc:
+            print(f'[filler-daily] error: {exc}')
+        time.sleep(FILLER_DAILY_CHECK_SECONDS)
+
+
+@app.route('/epg-web/api/filler/daily-status', methods=['GET', 'POST'])
+def api_filler_daily_status():
+    """GET: today's status text and what the check remembers.  POST {"send": true} builds it and sends the phone notice now;
+    {"check": true} runs the complete-show check now."""
+    body = request.json if request.method == 'POST' and request.is_json else {}
+    body = body or {}
+    out = {}
+    if body.get('check'):
+        out['completed_now'] = _filler_finish_completed_shows()
+    text = _filler_daily_status_text()
+    if body.get('send'):
+        out['sent'] = _send_phone_push('24/7 capture status', text)
+    state = _read_filler_daily()
+    return jsonify(dict(ok=True, text=text, completed=state.get('completed', {}),
+                        push_configured=bool(re.sub(r'[^A-Za-z0-9_-]', '', str(load_config().get('ntfy_topic') or ''))), **out))
 
 
 @app.route('/epg-web/api/guide-descriptions')
@@ -12572,6 +12714,77 @@ def _plan_capture_items(day_start, day_end, show_all=False, now=None):
     return out
 
 
+def _cancelled_by_you(now=None, db_path=None):
+    """Bookings you cancelled by hand whose airing has not ended yet (newest airing last), for the Planner's Restore list."""
+    now = time.time() if now is None else now
+    conn = sqlite3.connect(db_path or _guide_db_path(), timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute("SELECT rec_id,title,channel,start_ts,stop_ts,stream_provider,season_num,episode_num "
+                            "FROM recordings WHERE status='cancelled' AND failure_reason='Cancelled by user' AND stop_ts>? "
+                            "ORDER BY start_ts", (now,)).fetchall()
+    finally:
+        conn.close()
+    return [{'id': r['rec_id'], 'title': r['title'], 'channel': r['channel'], 'start_ts': r['start_ts'],
+             'stop_ts': r['stop_ts'], 'provider': r['stream_provider'] or 'primestreams',
+             'season': r['season_num'], 'episode': r['episode_num']} for r in rows]
+
+
+def _restore_cancelled(rec_id, now=None):
+    """Put a booking you cancelled back in the queue.  Only an airing still to come that nothing else now needs the
+    connection for.  Returns (ok, message)."""
+    now = time.time() if now is None else now
+    row = _plan_booking(rec_id)
+    if not row:
+        return False, 'Recording not found'
+    if _rec_status_base(row['status']) != 'cancelled':
+        return False, 'That booking is not cancelled'
+    if float(row['stop_ts'] or 0) <= now:
+        return False, 'That airing is over'
+    provider = row.get('stream_provider') or 'primestreams'
+    if provider == 'primestreams':
+        other = _primestreams_conflict(row['start_ts'], row['stop_ts'], exclude_rec_id=rec_id)
+        if other:
+            name = other['title'] if not isinstance(other, tuple) else other[0]
+            return False, f'PrimeStreams is booked then for {name}; cancel or move that one first'
+    else:
+        try:
+            conn = sqlite3.connect(_guide_db_path(), timeout=5)
+            clash = conn.execute("SELECT title FROM recordings WHERE rec_id!=? AND COALESCE(stream_provider,'primestreams')='eaglecast' "
+                                 "AND status IN ('queued','scheduled','agent_claimed','preflight','waiting','recording') "
+                                 "AND start_ts<? AND stop_ts>?", (rec_id, float(row['stop_ts']) + CONNECTION_HANDOVER_SECONDS,
+                                                                   float(row['start_ts']) - CONNECTION_HANDOVER_SECONDS)).fetchone()
+            conn.close()
+        except sqlite3.Error:
+            clash = None
+        if clash:
+            return False, f'Eaglecast is booked then for {clash[0]}; cancel or move that one first'
+    with _rec_lock:
+        mem = _recs.get(rec_id)
+        if mem is not None:
+            mem['status'] = 'queued'
+        event = _rec_cancel_events.get(rec_id)
+        if event is not None:
+            event.clear()
+    _db_update_rec_status(rec_id, 'queued', '')
+    return True, 'Restored'
+
+
+@app.route('/epg-web/api/cancelled-bookings')
+def api_cancelled_bookings():
+    try:
+        return jsonify({'ok': True, 'items': _cancelled_by_you()})
+    except sqlite3.Error as exc:
+        return jsonify({'ok': False, 'error': str(exc)}), 503
+
+
+@app.route('/epg-web/api/recording-restore', methods=['POST'])
+def api_recording_restore():
+    """Undo a Cancel: ``{"id": rec_id}`` puts the booking you cancelled back in the queue."""
+    ok, message = _restore_cancelled(str((request.json or {}).get('id') or ''))
+    return jsonify({'ok': ok, 'message': message}), (200 if ok else 409)
+
+
 def _plan_booking(rec_id):
     """One recording row as a dict, or None."""
     try:
@@ -14062,6 +14275,7 @@ tr:hover td{background:#141414;}
       <span id="planner-note" style="font-size:12px;color:#64748b;"></span>
     </div>
     <div id="planner-grid" style="overflow-x:auto;"></div>
+    <div id="planner-cancelled" style="margin-top:12px;"></div>
     <div id="planner-detail" style="display:none;margin-top:12px;padding:12px;background:#141414;border:1px solid #2d2d2d;border-radius:8px;font-size:13px;"></div>
     <div style="font-size:11px;color:#64748b;margin-top:10px;">
       Each row is one streaming connection. Gold = film, blue = episode or other; green = recording now, grey = done, red = failed.
@@ -15195,8 +15409,33 @@ async function fixOverlapsNow(btn) {
   loadOverlapStatus();
   loadPlanner();
 }
+async function loadCancelledByYou() {
+  const box = document.getElementById('planner-cancelled');
+  if (!box) return;
+  try {
+    const d = await (await fetch('/epg-web/api/cancelled-bookings')).json();
+    const items = d.items || [];
+    if (!items.length) { box.innerHTML = ''; return; }
+    let h = '<div style="font-size:12px;color:#94a3b8;margin-bottom:4px;">Cancelled by you (airings still to come). Restore puts one back in the queue.</div>';
+    items.forEach(it => {
+      const when = new Date(it.start_ts * 1000).toLocaleString([], {weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'});
+      const ep = (it.season != null && it.episode != null) ? ' S' + it.season + 'E' + it.episode : '';
+      h += '<div style="display:flex;gap:10px;align-items:center;padding:4px 0;border-top:1px solid #1f1f1f;font-size:12px;">'
+        + '<span style="flex:1;color:#cbd5e1;"><b>' + esc(it.title) + '</b>' + esc(ep) + ' · ' + esc(it.channel) + ' · ' + esc(when) + '</span>'
+        + '<button class="btn btn-sm" data-restore="' + esc(it.id) + '" onclick="restoreCancelled(this.dataset.restore, this)">↩ Restore</button></div>';
+    });
+    box.innerHTML = h;
+  } catch (e) { box.innerHTML = ''; }
+}
+async function restoreCancelled(id, btn) {
+  btn.disabled = true;
+  const r = await plannerCall('/epg-web/api/recording-restore', {id: id});
+  if (!r.ok) { btn.disabled = false; alert(r.message || 'Could not restore it'); return; }
+  loadPlanner();
+}
 async function loadPlanner() {
   loadOverlapStatus();
+  loadCancelledByYou();
   const box = document.getElementById('planner-grid');
   box.innerHTML = '<div class="empty">Loading…</div>';
   try {
@@ -19924,6 +20163,7 @@ if __name__ == '__main__':
     threading.Thread(target=_auto_record_wanted_loop, name='epg-auto-wanted-loop', daemon=True).start()
     threading.Thread(target=_overlap_check_loop, name='epg-overlap-check', daemon=True).start()
     threading.Thread(target=_disk_history_loop, name='epg-disk-history', daemon=True).start()
+    threading.Thread(target=_filler_daily_loop, name='epg-filler-daily', daemon=True).start()
     print(f'\n  EPG Manager Web {VERSION}')
     print(  '  ──────────────────────')
     print(  '  Open: http://localhost:5001/epg-web\n')
