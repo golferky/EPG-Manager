@@ -3919,3 +3919,47 @@ class PreflightTimingLogTests(unittest.TestCase):
 
     def test_a_bad_step_table_never_raises(self):
         recording_agent.log_preflight_timing({'title': 'X'}, {'a': 'not a number'}, 0, 0)
+
+
+class IMessageNoticeTests(unittest.TestCase):
+    class FakeApi:
+        def __init__(self, notices):
+            self._notices, self.acked = notices, []
+
+        def notices(self):
+            return self._notices
+
+        def notices_sent(self, ids):
+            self.acked.extend(ids)
+
+    def _runner(self, calls, code=0, err=""):
+        def run(args, **kwargs):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, code, stdout="", stderr=err)
+        return run
+
+    def test_text_and_recipient_are_arguments_never_part_of_the_script(self):
+        calls = []
+        ok, _ = recording_agent.send_imessage("+15551230000", 'Raymond "done"; tell app', self._runner(calls))
+        self.assertTrue(ok)
+        self.assertEqual(calls[0][0], "osascript")
+        self.assertEqual(calls[0][-2:], ["+15551230000", 'Raymond "done"; tell app'])
+        self.assertNotIn("Raymond", calls[0][2])
+
+    def test_a_failed_send_is_reported_and_not_acknowledged(self):
+        calls = []
+        api = self.FakeApi([{"id": "1", "title": "A", "text": "x"}, {"id": "2", "title": "B", "text": "y"}])
+        sent = recording_agent.deliver_notices(api, {"imessage_to": "me@example.test"},
+                                               self._runner(calls, code=1, err="not allowed"))
+        self.assertEqual(sent, 0)
+        self.assertEqual(api.acked, [])
+        self.assertEqual(len(calls), 1)            # it stops at the first failure and tries again next time
+
+    def test_sent_notices_are_acknowledged_and_nothing_is_taken_without_a_recipient(self):
+        calls = []
+        api = self.FakeApi([{"id": "1", "title": "24/7 capture status", "text": "178 of 210"}])
+        self.assertEqual(recording_agent.deliver_notices(api, {}, self._runner(calls)), 0)
+        self.assertEqual(calls, [])
+        self.assertEqual(recording_agent.deliver_notices(api, {"imessage_to": "+15551230000"}, self._runner(calls)), 1)
+        self.assertEqual(api.acked, ["1"])
+        self.assertIn("24/7 capture status", calls[0][-1])
