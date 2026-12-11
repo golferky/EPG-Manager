@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261211a"
+VERSION = "v20261211b"
 
 app = Flask(__name__)
 
@@ -13256,6 +13256,8 @@ nav{background:#111;border-bottom:1px solid #1e1e1e;padding:0 20px;
 .prog-ep{font-size:9px;color:#64748b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:100%;line-height:1.2;margin-top:1px;}
 .prog-block:hover{background:#243460;border-color:#3b5bdb;}
 .prog-block.now{background:#1a3a2a;border-color:#2d5a3d;}
+.prog-block.clash{opacity:.45;}
+.prog-block.clash .prog-title,.prog-block.clash .prog-ep{text-decoration:line-through;}
 .prog-block.in-plex{border-top:3px solid #a78bfa !important;box-shadow:inset 0 2px 0 #7c3aed44;}
 /* Category colour bands — left border + subtle tint (use .prog-block.cat-* for specificity over .prog-block.now) */
 .prog-block.cat-sports  {background:#0e1c35;border-left-color:#3b82f6;}
@@ -15928,7 +15930,7 @@ function renderGuide() {
       progHTML += `<div class="prog-block" style="left:0;width:${totalPx - 2}px;opacity:0.35;font-style:italic;cursor:default;background:#555;">No guide data</div>`;
     }
     for (const p of chProgs) {
-      if (p.clash) continue;   // blank: a booking now holds the connection this airing would need
+      const isClash = !!p.clash;   // a booking holds the connection this airing would need: shown struck through
       const pStart = Math.max(p.start_ts, wsTs);
       const pEnd   = Math.min(p.stop_ts,  weTs);
       const left   = (pStart - wsTs) / 60 * PX_PER_MIN;
@@ -15951,7 +15953,7 @@ function renderGuide() {
       const normKey   = _normTitle(p.title);
       const cachedQ   = hasPlex && _plexInfoCache[normKey] ? _resLabel(_plexInfoCache[normKey]) : '';
       const plexBtn   = hasPlex ? `<span class="plex-play-btn" title="Play in VLC" data-ptitle="${esc(p.title)}" onclick="event.stopPropagation();playPlex(this.dataset.ptitle)">▶</span><span class="plex-qual" data-qtitle="${esc(p.title)}" id="pq-${normKey.replace(/[^a-z0-9]/g,'')}">${cachedQ}</span>` : '';
-      const recBtnEl  = (!hasPlex && !isRecording && !isScheduled)
+      const recBtnEl  = (!isClash && !hasPlex && !isRecording && !isScheduled)
                         ? `<span class="rec-btn" title="${hasPlexEpisode?'Re-record this Plex episode':'Record'}" data-rkey="${esc(recKey2)}" onclick="event.stopPropagation();quickRecord(this.dataset.rkey,this)">${hasPlexEpisode?'↻':'⏺'}</span>` : '';
       const isMovie  = p.prog_type === 'MV' || (!p.prog_type && /\(\d{4}\)\s*$/.test(p.title));
       const isSeries = !isMovie && (p.prog_type === 'EP' || p.prog_type === 'SH' || p.season_num != null || (p.episode_title && p.episode_title.length > 0));
@@ -15977,7 +15979,7 @@ function renderGuide() {
       if (p.season_num != null) epParts.push(`S${p.season_num}${p.episode_num != null ? 'E'+p.episode_num : ''}`);
       if (p.episode_title) epParts.push(p.episode_title);
       const epLine = epParts.join(' · ');
-      progHTML += `<div class="prog-block${isNow?' now':''}${(hasPlex || hasPlexEpisode)?' in-plex':''}${catI.cls?' '+catI.cls:''}"
+      progHTML += `<div class="prog-block${isNow?' now':''}${(hasPlex || hasPlexEpisode)?' in-plex':''}${isClash?' clash':''}${catI.cls?' '+catI.cls:''}"
         style="left:${left}px;width:${width}px;"
         onmouseenter="showTip(event,${pd.replace(/"/g,'&quot;')})"
         onmouseleave="hideTip()"
