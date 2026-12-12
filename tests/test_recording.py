@@ -7781,6 +7781,110 @@ class RestoreCancelledTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT status FROM recordings WHERE rec_id='a'").fetchone()[0], "cancelled")
 
 
+class AvoidChannelsTests(unittest.TestCase):
+    """The "Channels to avoid" card: automatic booking skips a channel for a while, then it comes back by itself."""
+
+    def _api(self, cfg, rows=()):
+        import sqlite3 as sq, tempfile
+        db = os.path.join(tempfile.mkdtemp(), "g.db")
+        conn = sq.connect(db)
+        conn.execute("CREATE TABLE recordings (channel_id, channel, start_ts, stop_ts, status, failure_reason, stream_provider)")
+        conn.executemany("INSERT INTO recordings (channel_id, channel, start_ts, status, failure_reason) VALUES (?,?,?,?,?)", rows)
+        conn.commit()
+        conn.close()
+        saved = {}
+
+        def save(c):
+            saved.update(c)
+            cfg.update(c)
+        patches = [mock.patch.object(server, "load_config", side_effect=lambda: cfg),
+                   mock.patch.object(server, "save_config", side_effect=save),
+                   mock.patch.object(server, "_guide_db_path", return_value=db),
+                   mock.patch.object(server, "_stats_since_ts", return_value=0)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return server.app.test_client()
+
+    def test_an_entry_works_until_it_lapses(self):
+        now = time.time()
+        cfg = {"avoid_channels": [{"channel": "Cinemax", "channel_id": "", "until_ts": now + 86400},
+                                  {"channel": "Starz", "until_ts": now - 5}]}
+        self.assertTrue(server._channel_avoided(cfg, "x", "CINEMAX", now))
+        self.assertFalse(server._channel_avoided(cfg, "x", "Starz", now))             # lapsed: the channel is back
+        self.assertFalse(server._channel_avoided(cfg, "x", "Cinemax Classics", now))  # the exact channel only
+        self.assertTrue(server._is_bad_channel(cfg, "x", "Cinemax"))                   # every automatic booker already asks this
+        self.assertFalse(server._is_bad_channel(cfg, "x", "Starz"))
+
+    def test_an_entry_can_match_by_channel_id(self):
+        now = time.time()
+        cfg = {"avoid_channels": [{"channel": "Cinemax", "channel_id": "id9", "until_ts": now + 100}]}
+        self.assertTrue(server._channel_avoided(cfg, "id9", "Some other label", now))
+
+    def test_add_extend_remove_and_history(self):
+        cfg = {}
+        client = self._api(cfg)
+        self.assertEqual(client.post("/epg-web/api/avoid-channels", json={"action": "add", "channel": "Cinemax", "days": 7}).status_code, 200)
+        view = client.get("/epg-web/api/avoid-channels").get_json()
+        self.assertEqual([a["channel"] for a in view["active"]], ["Cinemax"])
+        self.assertEqual(view["active"][0]["days_left"], 7)
+        client.post("/epg-web/api/avoid-channels", json={"action": "extend", "channel": "cinemax", "days": 30})
+        self.assertEqual(len(cfg["avoid_channels"]), 1)                                    # restarted, not duplicated
+        self.assertEqual(client.get("/epg-web/api/avoid-channels").get_json()["active"][0]["days_left"], 30)
+        client.post("/epg-web/api/avoid-channels", json={"action": "remove", "channel": "Cinemax"})
+        view = client.get("/epg-web/api/avoid-channels").get_json()
+        self.assertEqual(view["active"], [])
+        self.assertTrue(view["past"][0]["removed"])                                        # kept as history, not deleted
+        self.assertEqual(len(cfg["avoid_channels"]), 1)
+
+    def test_the_length_is_limited_and_a_bad_request_is_refused(self):
+        client = self._api({})
+        client.post("/epg-web/api/avoid-channels", json={"action": "add", "channel": "X", "days": 4000})
+        self.assertEqual(client.get("/epg-web/api/avoid-channels").get_json()["active"][0]["days_left"], server.AVOID_MAX_DAYS)
+        self.assertEqual(client.post("/epg-web/api/avoid-channels", json={"action": "add"}).status_code, 400)
+        self.assertEqual(client.post("/epg-web/api/avoid-channels", json={"action": "extend", "channel": "Nope"}).status_code, 404)
+
+    def test_failing_channels_are_only_suggested_never_avoided_by_themselves(self):
+        now = time.time()
+        rows = [("c1", "Cinemax", now - 3600 * i, "failed", "Incoming stream probe failed: ffprobe 5XX Server Error") for i in range(1, 5)]
+        rows += [("c1", "Cinemax", now - 3600 * 10, "done", ""),
+                 ("c2", "HBO", now - 3600, "done", ""), ("c2", "HBO", now - 7200, "failed", "Not recorded: a film needed the only free streaming connection"),
+                 ("c3", "AMC", now - 3600, "failed", "Cancelled by user")]
+        cfg = {}
+        client = self._api(cfg, rows)
+        view = client.get("/epg-web/api/avoid-channels").get_json()
+        self.assertEqual([s["channel"] for s in view["suggestions"]], ["Cinemax"])         # drops and cancels are not attempts
+        self.assertEqual((view["suggestions"][0]["failed"], view["suggestions"][0]["attempts"]), (4, 5))
+        self.assertEqual(view["active"], [])
+        self.assertNotIn("avoid_channels", cfg)
+        client.post("/epg-web/api/avoid-channels", json={"action": "add", "channel": "Cinemax"})
+        self.assertEqual(client.get("/epg-web/api/avoid-channels").get_json()["suggestions"], [])   # no longer suggested once avoided
+
+    def test_automatic_booking_is_refused_on_an_avoided_channel_but_a_manual_one_is_not(self):
+        now = time.time()
+        cfg = {"avoid_channels": [{"channel": "Cinemax", "until_ts": now + 3600}]}
+        client = self._api(cfg)
+        body = {"title": "The Darkest Minds", "channel_id": "c1", "channel_name": "Cinemax", "start_ts": now + 7200, "stop_ts": now + 14400}
+        for origin in ("wanted", "weekly", "upgrade"):
+            refused = client.post("/epg-web/api/record", json=dict(body, origin=origin))
+            self.assertEqual(refused.status_code, 409)
+            self.assertTrue(refused.get_json()["avoided_channel"])
+        self.assertNotIn("avoided_channel", client.post("/epg-web/api/record", json=body).get_json() or {})
+
+    def test_a_lapsed_entry_no_longer_refuses_automatic_booking(self):
+        now = time.time()
+        cfg = {"avoid_channels": [{"channel": "Cinemax", "until_ts": now - 1}]}
+        client = self._api(cfg)
+        body = {"title": "T", "channel_id": "c1", "channel_name": "Cinemax", "start_ts": now + 7200, "stop_ts": now + 14400, "origin": "wanted"}
+        self.assertNotIn("avoided_channel", client.post("/epg-web/api/record", json=body).get_json() or {})
+
+    def test_the_card_is_on_the_health_tab_and_names_with_quotes_cannot_break_it(self):
+        html = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertIn('id="avoid-body"', html)
+        self.assertIn("loadAvoidChannels(); loadBlockedFeeds();", html)
+        self.assertIn("data-channel=", html)                     # the name rides in an attribute, not in an onclick string
+
+
 class FillerDailyTests(unittest.TestCase):
     def setUp(self):
         self.cfg = {"timezone": "America/New_York", "filler_enabled": True,
@@ -7906,7 +8010,7 @@ class FailurePatternsTests(unittest.TestCase):
         self.assertEqual(client.post("/epg-web/api/recording-health/failure-patterns").status_code, 405)
         page = client.get("/epg-web").get_data(as_text=True)
         self.assertIn("Failure patterns", page)
-        self.assertIn("loadFailurePatterns(); loadBlockedFeeds();", page)
+        self.assertIn("loadFailurePatterns(); loadAvoidChannels(); loadBlockedFeeds();", page)
 
 
 class PlexSeriesClosedTests(unittest.TestCase):

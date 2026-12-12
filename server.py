@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261212a"
+VERSION = "v20261212b"
 
 app = Flask(__name__)
 
@@ -530,14 +530,153 @@ def _is_automatic_recording_quarantined_channel(name):
 def _is_bad_channel(cfg, channel_id, channel_name):
     """Is this channel on the owner's "do not record automatically from here" list?
 
-    ``"bad_channels": ["Channel name or id", ...]`` in the dashboard config.  It only affects
-    unattended recording (Wanted films and quality upgrades); a Record you press yourself still works.
+    Two lists feed it.  ``"bad_channels": ["Channel name or id", ...]`` in the dashboard config never expires.  The
+    "Channels to avoid" card (``avoid_channels``) holds entries that lapse by themselves (``_channel_avoided``).
+    It only affects unattended recording; a Record you press yourself still works.
     """
+    if _channel_avoided(cfg, channel_id, channel_name):
+        return True
     listed = cfg.get('bad_channels') or []
     if isinstance(listed, str):
         listed = [listed]
     wanted = {fold_title(str(item)) for item in listed if str(item).strip()}
     return bool(wanted) and (fold_title(channel_name or '') in wanted or fold_title(channel_id or '') in wanted)
+
+
+AVOID_DEFAULT_DAYS = 14        # a channel to avoid comes back by itself after this long unless the owner picks another length
+AVOID_MAX_DAYS = 90
+
+
+def _avoid_list(cfg):
+    """The "Channels to avoid" entries: [{channel, channel_id, until_ts, note, added_ts, ended_ts}] kept in the config."""
+    items = cfg.get('avoid_channels') or []
+    if not isinstance(items, list):
+        return []
+    return [i for i in items if isinstance(i, dict) and (i.get('channel') or i.get('channel_id'))]
+
+
+def _channel_avoided(cfg, channel_id, channel_name, now=None):
+    """The active "Channels to avoid" entry for this channel, or None.  An entry lapses when its ``until_ts`` passes, so
+    a channel that has improved is tried again without anyone remembering to switch it back on.  Automatic booking
+    only: a Record you press yourself is never refused by it."""
+    now = time.time() if now is None else now
+    name = fold_title(channel_name or '')
+    cid = str(channel_id or '')
+    for item in _avoid_list(cfg):
+        if float(item.get('until_ts') or 0) <= now:
+            continue
+        if item.get('channel_id') and cid and str(item['channel_id']) == cid:
+            return item
+        if item.get('channel') and name and fold_title(item['channel']) == name:
+            return item
+    return None
+
+
+def _avoid_suggestions(rows, now, cfg, days=30, min_failures=3, min_pct=50):
+    """Channels that keep failing, offered with an Avoid button.  Only a suggestion: nothing is avoided until the
+    owner presses it.  Counts finished attempts since the stats date (cancelled and "Not recorded:" ones are not attempts)."""
+    since = now - days * 86400
+    resets = _channel_resets()
+    channels = {}
+    for row in rows:
+        start = row.get('start_ts') or 0
+        cid = str(row.get('channel_id') or '')
+        if not (since <= start <= now) or start <= resets.get(cid, 0):
+            continue
+        status = _rec_status_base(row.get('status'))
+        failed = status in ('failed', 'error')
+        if not (failed or status in ('done', 'done_ts')):
+            continue
+        reason = row.get('failure_reason')
+        if failed and (_is_deliberate_drop(reason) or str(reason or '').strip().lower() == 'cancelled by user'):
+            continue
+        name = row.get('channel') or cid
+        slot = channels.setdefault(name, {'channel': name, 'channel_id': cid, 'attempts': 0, 'failed': 0, 'kinds': {}})
+        slot['attempts'] += 1
+        if failed:
+            slot['failed'] += 1
+            kind = _failure_kind(reason)
+            slot['kinds'][kind] = slot['kinds'].get(kind, 0) + 1
+    out = []
+    for slot in channels.values():
+        pct = round(100 * slot['failed'] / slot['attempts']) if slot['attempts'] else 0
+        if slot['failed'] < min_failures or pct < min_pct:
+            continue
+        if _channel_avoided(cfg, slot['channel_id'], slot['channel'], now):
+            continue
+        kinds = sorted(slot.pop('kinds').items(), key=lambda kv: -kv[1])
+        slot['pct'] = pct
+        slot['top_kind'] = kinds[0][0] if kinds else ''
+        out.append(slot)
+    out.sort(key=lambda x: (-x['failed'], -x['pct'], x['channel']))
+    return out[:15]
+
+
+def _avoid_view(cfg, rows, now):
+    """What the "Channels to avoid" card shows: active entries, lapsed or removed ones (kept as history), suggestions."""
+    active, past = [], []
+    for item in _avoid_list(cfg):
+        until = float(item.get('until_ts') or 0)
+        entry = {'channel': item.get('channel') or item.get('channel_id'), 'channel_id': item.get('channel_id') or '',
+                 'note': item.get('note') or '', 'until': _local_dt(until).strftime('%b %d') if until else '',
+                 'until_ts': until, 'days_left': max(0, -(-int(until - now) // 86400)),
+                 'removed': bool(item.get('ended_ts'))}
+        (active if until > now else past).append(entry)
+    past.sort(key=lambda e: e['until_ts'], reverse=True)
+    return {'default_days': AVOID_DEFAULT_DAYS, 'max_days': AVOID_MAX_DAYS, 'active': active, 'past': past[:20],
+            'suggestions': _avoid_suggestions(rows, now, cfg)}
+
+
+@app.route('/epg-web/api/avoid-channels', methods=['GET', 'POST'])
+def api_avoid_channels():
+    """Channels automatic booking skips for a while.  GET shows them with suggestions; POST ``{"action": "add"|"extend"|
+    "remove", "channel": ..., "channel_id": ..., "days": N, "note": ...}``.  Every entry lapses (default 14 days, at most
+    90); removing one ends it now and keeps it as history.  A Record pressed by hand is never refused."""
+    cfg = load_config()
+    now = time.time()
+    if request.method == 'POST':
+        data = request.json or {}
+        action = str(data.get('action') or '')
+        channel = str(data.get('channel') or '').strip()
+        channel_id = str(data.get('channel_id') or '').strip()
+        if action not in ('add', 'extend', 'remove') or not (channel or channel_id):
+            return jsonify({'error': 'Say which channel, and add, extend or remove.'}), 400
+        try:
+            days = max(1, min(int(data.get('days') or AVOID_DEFAULT_DAYS), AVOID_MAX_DAYS))
+        except (TypeError, ValueError):
+            days = AVOID_DEFAULT_DAYS
+        items = _avoid_list(cfg)
+        key = fold_title(channel)
+        mine = [i for i in items if float(i.get('until_ts') or 0) > now
+                and ((channel_id and str(i.get('channel_id') or '') == channel_id)
+                     or (key and fold_title(i.get('channel') or '') == key))]
+        if action == 'remove':
+            for item in mine:
+                item['until_ts'] = now
+                item['ended_ts'] = now
+        elif mine:                                  # add or extend an entry that is still running: restart its clock
+            for item in mine:
+                item['until_ts'] = now + days * 86400
+                if data.get('note'):
+                    item['note'] = str(data['note'])[:200]
+        elif action == 'add':
+            items.append({'channel': channel or channel_id, 'channel_id': channel_id, 'added_ts': now,
+                          'until_ts': now + days * 86400, 'note': str(data.get('note') or '')[:200]})
+        else:
+            return jsonify({'error': 'That channel is not on the list.'}), 404
+        cfg['avoid_channels'] = items
+        save_config(cfg)
+        return jsonify({'ok': True})
+    try:
+        conn = sqlite3.connect(_guide_db_path(), timeout=30)
+        conn.row_factory = sqlite3.Row
+        rows = [dict(r) for r in conn.execute("SELECT channel_id, channel, start_ts, status, failure_reason "
+                                              "FROM recordings WHERE start_ts > ? AND start_ts <= ?",
+                                              (now - 30 * 86400, now)).fetchall()]
+        conn.close()
+    except sqlite3.Error:
+        rows = []
+    return jsonify(_avoid_view(cfg, rows, now))
 
 
 def _is_quality_variant_channel_name(name):
@@ -8214,7 +8353,7 @@ def _best_incomplete_rerecord(title, expected_seconds):
         if films_only_clean and not _is_rerecord_channel(channel):
             skipped_ads += 1
             continue
-        if _wanted_avoided(title, channel, cfg):
+        if _wanted_avoided(title, channel, cfg) or _channel_avoided(cfg, channel_id, channel):
             continue
         if (_is_foreign_recording_feed(channel)
                 or _is_automatic_recording_quarantined_channel(channel)):
@@ -12419,6 +12558,13 @@ def api_record():
     # one is retried on ANOTHER airing by the retry search, not by booking the same one over and over.
     if origin != 'manual' and _airing_already_attempted(channel_id, start_ts, title):
         return jsonify({'ok': True, 'id': 'dup', 'dup': True, 'already_tried': True})
+    # A channel on the "Channels to avoid" card is skipped by every automatic booker (weekly, series, Wanted, upgrades) until
+    # its entry lapses; a booking pressed by hand always goes through.
+    if origin != 'manual':
+        avoided = _channel_avoided(load_config(), channel_id, data.get('channel_name') or data.get('channel'))
+        if avoided:
+            return jsonify({'ok': False, 'avoided_channel': True,
+                            'error': f"{avoided.get('channel') or 'This channel'} is on your Channels to avoid list, so automatic booking skips it."}), 409
     rec_id     = str(uuid.uuid4())[:8]
     cfg2        = load_config()
     guide_db    = cfg2.get('guide_db_path', os.path.join(BASE_DIR, 'guide.db'))
@@ -14198,6 +14344,23 @@ tr:hover td{background:#141414;}
   <div class="card" style="margin-top:12px;">
     <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
       <div>
+        <h2 style="margin:0;">⛔ Channels to avoid</h2>
+        <div style="font-size:12px;color:#64748b;margin-top:3px;">Automatic booking (Wanted, series, weekly, re-records) skips these channels for a while, then tries them again by itself. Anything you book by hand still goes through.</div>
+      </div>
+      <button class="btn btn-ghost btn-sm" style="margin-left:auto;" onclick="loadAvoidChannels()">Refresh</button>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
+      <input id="avoid-channel" type="text" placeholder="Channel name, exactly as in the guide" style="flex:1;min-width:200px;background:#111827;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:6px 9px;font-size:12px;">
+      <select id="avoid-days" style="background:#1a1a1a;border:1px solid #2d2d2d;border-radius:6px;color:#cbd5e1;padding:5px 8px;font-size:12px;">
+        <option value="7">7 days</option><option value="14" selected>14 days</option><option value="30">30 days</option><option value="60">60 days</option><option value="90">90 days</option>
+      </select>
+      <button class="btn btn-ghost btn-sm" onclick="addAvoidChannel()">Avoid it</button>
+    </div>
+    <div id="avoid-body" style="font-size:13px;"></div>
+  </div>
+  <div class="card" style="margin-top:12px;">
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
+      <div>
         <h2 style="margin:0;">🔎 Failure patterns</h2>
         <div style="font-size:12px;color:#64748b;margin-top:3px;">When and where recordings fail, so we can learn when not to record. It only watches: nothing here blocks or limits a booking. A row marked "few" has too little data to trust.</div>
       </div>
@@ -14562,7 +14725,7 @@ function loadTabContent(name) {
   if (name === '247') load247();
   if (name === 'schedule') { loadSchedule(); loadSeriesRecordings(); }
   if (name === 'plex-series') loadPlexSeries();
-  if (name === 'health') { loadRecordingHealth(); loadStatsSince(); loadChannelReport(); loadFailurePatterns(); loadBlockedFeeds(); loadCommercialReview(); loadIncompletePlexCopies(); loadPlexTransferDebris(); loadRawLogFiles(); loadRecFiles(); }
+  if (name === 'health') { loadRecordingHealth(); loadStatsSince(); loadChannelReport(); loadFailurePatterns(); loadAvoidChannels(); loadBlockedFeeds(); loadCommercialReview(); loadIncompletePlexCopies(); loadPlexTransferDebris(); loadRawLogFiles(); loadRecFiles(); }
   if (name === 'conversions') { loadTsFiles(); pollConversions(); }
   if (name === 'storage') loadStorageTab();
   if (name === 'planner') loadPlanner();
@@ -19035,6 +19198,55 @@ async function loadChannelReport() {
         + '<div class="chrec-detail" style="display:none;margin:8px 0 0 14px;"></div></div>';
     }).join('');
   } catch (e) { list.textContent = 'Could not load the channel report: ' + e.message; }
+}
+
+// Channels automatic booking skips for a while (each lapses by itself); suggestions only become entries when you press Avoid.
+// The channel name travels in a data attribute, never inside an onclick string, so quotes in a name cannot break the page.
+async function loadAvoidChannels() {
+  const box = document.getElementById('avoid-body');
+  if (!box) return;
+  try {
+    const d = await (await fetch('/epg-web/api/avoid-channels')).json();
+    if (d.error) throw new Error(d.error);
+    const days = d.default_days;
+    const button = (label, action, channel, channelId) => '<button class="btn btn-ghost btn-sm avoid-act" data-action="' + action
+      + '" data-channel="' + esc(channel).split('"').join('&quot;') + '" data-channel-id="' + esc(channelId || '').split('"').join('&quot;') + '">' + label + '</button>';
+    let html = '';
+    html += (d.active || []).length ? (d.active || []).map(a =>
+      '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;border:1px solid #7f1d1d;background:#1c0f12;border-radius:8px;padding:8px 12px;margin-bottom:8px;">'
+      + '<b>' + esc(a.channel) + '</b><span style="color:#fca5a5;">avoided until ' + esc(a.until) + ' (' + a.days_left + ' day' + (a.days_left === 1 ? '' : 's') + ' left)</span>'
+      + (a.note ? '<span style="color:#94a3b8;">' + esc(a.note) + '</span>' : '')
+      + '<span style="margin-left:auto;display:flex;gap:6px;">' + button('Another ' + days + ' days', 'extend', a.channel, a.channel_id)
+      + button('Try it again now', 'remove', a.channel, a.channel_id) + '</span></div>').join('')
+      : '<div style="color:#86efac;margin-bottom:10px;">No channel is being avoided.</div>';
+    if ((d.suggestions || []).length) {
+      html += '<div style="color:#fbbf24;font-weight:600;margin:10px 0 4px;">Failing a lot lately (a suggestion only: nothing is avoided until you press the button)</div>'
+        + d.suggestions.map(x => '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px;"><b>' + esc(x.channel) + '</b>'
+          + '<span style="color:#f87171;">' + x.failed + ' of ' + x.attempts + ' failed (' + x.pct + '%)</span>'
+          + (x.top_kind ? '<span style="color:#94a3b8;">mostly: ' + esc(x.top_kind) + '</span>' : '')
+          + '<span style="margin-left:auto;">' + button('Avoid for ' + days + ' days', 'add', x.channel, x.channel_id) + '</span></div>').join('');
+    }
+    if ((d.past || []).length) {
+      html += '<details style="margin-top:10px;"><summary style="cursor:pointer;color:#93c5fd;">Earlier ones (' + d.past.length + ')</summary><div style="color:#94a3b8;margin-top:6px;">'
+        + d.past.map(p => esc(p.channel) + (p.removed ? ': ended early on ' : ': lapsed on ') + esc(p.until)).join('<br>') + '</div></details>';
+    }
+    box.innerHTML = html;
+    box.querySelectorAll('.avoid-act').forEach(b => {
+      b.onclick = () => avoidChannelAction(b.dataset.action, b.dataset.channel, b.dataset.channelId);
+    });
+  } catch (e) { box.textContent = 'Could not load the channels to avoid: ' + e.message; }
+}
+async function avoidChannelAction(action, channel, channelId) {
+  const days = parseInt(document.getElementById('avoid-days').value, 10) || 14;
+  await post('/epg-web/api/avoid-channels', {action: action, channel: channel, channel_id: channelId || '', days: days});
+  loadAvoidChannels();
+}
+async function addAvoidChannel() {
+  const input = document.getElementById('avoid-channel');
+  const name = (input.value || '').trim();
+  if (!name) { input.focus(); return; }
+  await avoidChannelAction('add', name, '');
+  input.value = '';
 }
 
 // Where and when recordings fail (read-only; nothing here limits a booking).
