@@ -3349,6 +3349,44 @@ class WantedChoicesFallbackTests(unittest.TestCase):
         self.assertEqual(data["source"], "tmdb")
         self.assertEqual(data["matches"][0]["year"], "1975")
 
+    def test_a_new_film_missing_from_omdb_is_added_from_tmdb_for_that_year(self):
+        import io
+        seen = []
+        omdb = {"Response": "True", "Search": [{"Title": "Verity", "Year": "1992", "imdbID": "tt1"}]}
+        new_film = [{"id": 9, "title": "Verity", "release_date": "2026-10-02", "overview": "x"}]
+
+        def fake(url, timeout=0):
+            url = url if isinstance(url, str) else url.full_url
+            seen.append(url)
+            if "omdbapi.com" in url:
+                if "?s=" in url:
+                    return io.BytesIO(json.dumps(omdb).encode())
+                return io.BytesIO(json.dumps({"Response": "True", "Title": "Verity", "Year": "1992", "imdbID": "tt1"}).encode())
+            if "themoviedb.org/3/search" in url:
+                return io.BytesIO(json.dumps({"results": new_film}).encode())
+            return io.BytesIO(json.dumps({"imdb_id": "tt9999999"}).encode())
+        with mock.patch.object(server, "load_config", return_value={"omdb_key": "o", "tmdb_key": "t"}), \
+             mock.patch("urllib.request.urlopen", side_effect=fake):
+            data = server.app.test_client().get("/epg-web/api/wanted/movie-matches?q=Verity%20(2026)&type=movie").get_json()
+        self.assertEqual([(m["year"], m["imdb_id"]) for m in data["matches"]], [("2026", "tt9999999"), ("1992", "tt1")])
+        self.assertTrue(any("search/movie" in u and "year=2026" in u for u in seen))
+
+    def test_tmdb_is_not_asked_when_omdb_already_has_that_year(self):
+        import io
+        seen = []
+        omdb = {"Response": "True", "Search": [{"Title": "Verity", "Year": "2026", "imdbID": "tt2"}]}
+
+        def fake(url, timeout=0):
+            url = url if isinstance(url, str) else url.full_url
+            seen.append(url)
+            if "?s=" in url:
+                return io.BytesIO(json.dumps(omdb).encode())
+            return io.BytesIO(json.dumps({"Response": "True", "Title": "Verity", "Year": "2026", "imdbID": "tt2"}).encode())
+        with mock.patch.object(server, "load_config", return_value={"omdb_key": "o", "tmdb_key": "t"}), \
+             mock.patch("urllib.request.urlopen", side_effect=fake):
+            server.app.test_client().get("/epg-web/api/wanted/movie-matches?q=Verity%20(2026)&type=movie")
+        self.assertFalse(any("themoviedb" in u for u in seen))
+
     def test_a_title_that_is_only_a_year_is_left_alone(self):
         data = self._get("q=%282012%29&type=movie", {"Response": "False", "Error": "Movie not found!"}, []).get_json()
         self.assertEqual(data["matches"], [])

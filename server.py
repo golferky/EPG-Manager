@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261211h"
+VERSION = "v20261212a"
 
 app = Flask(__name__)
 
@@ -9464,7 +9464,7 @@ def api_wanted():
     return jsonify({'error': 'Unknown action'}), 400
 
 
-def _tmdb_wanted_matches(query, item_type, cfg):
+def _tmdb_wanted_matches(query, item_type, cfg, year=''):
     """Wanted-title choices from TMDb, in the same shape as the OMDb ones.
 
     Used when OMDb has nothing, is rate-limited, or cannot be reached.  Up to five candidates get
@@ -9476,7 +9476,10 @@ def _tmdb_wanted_matches(query, item_type, cfg):
     if not tmdb_key:
         return []
     kind = 'tv' if item_type == 'series' else 'movie'
-    with urlreq.urlopen(f'https://api.themoviedb.org/3/search/{kind}?api_key={tmdb_key}&query={quote(query)}',
+    year_filter = ''
+    if year:
+        year_filter = f'&first_air_date_year={year}' if kind == 'tv' else f'&year={year}'
+    with urlreq.urlopen(f'https://api.themoviedb.org/3/search/{kind}?api_key={tmdb_key}&query={quote(query)}{year_filter}',
                         timeout=8) as response:
         results = json.loads(response.read()).get('results', [])
     matches = []
@@ -9546,7 +9549,9 @@ def api_wanted_movie_matches():
     def from_tmdb(reason):
         # OMDb has nothing (or is limited, or down): ask TMDb, which has its own generous limits.
         try:
-            tmdb = _tmdb_wanted_matches(query, item_type, cfg)
+            tmdb = _tmdb_wanted_matches(query, item_type, cfg, year_hint)
+            if not tmdb and year_hint:            # nothing for that exact year: show the title's other years
+                tmdb = _tmdb_wanted_matches(query, item_type, cfg)
         except Exception as exc:
             print(f'[wanted TMDb] {exc}')
             tmdb = []
@@ -9601,6 +9606,18 @@ def api_wanted_movie_matches():
             }))
         # Exact title results first, while retaining alternate spellings and
         # similarly named films for a conscious user choice.
+        # A film that is new may not be in OMDb yet, while OMDb still answers with older films of the
+        # same name (Verity 2026): when a year was asked for and none of OMDb's answers has it, ask
+        # TMDb for that year too and put what it knows first.
+        if year_hint and not any(str(m.get('year', ''))[:4] == year_hint for m in matches):
+            try:
+                extra = _tmdb_wanted_matches(query, item_type, cfg, year_hint)
+            except Exception as exc:
+                print(f'[wanted TMDb] {exc}')
+                extra = []
+            have = {m.get('imdb_id') for m in matches if m.get('imdb_id')}
+            matches = [m for m in extra if str(m.get('year', ''))[:4] == year_hint
+                       and not (m.get('imdb_id') and m['imdb_id'] in have)] + matches
         order_matches(matches)
         return jsonify({'matches': matches, 'type': item_type})
     except Exception as exc:
