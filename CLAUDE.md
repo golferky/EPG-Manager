@@ -151,6 +151,8 @@ Read this first. It records how the owner's machines are set up and how changes 
 
 - Find re-record sent the wrong id (dashboard v20261213b): a booking id looks like `rec_1795819151864_10243` (it has underscores), but the Recording Health buttons (Find re-record, Schedule best re-record, Move to Trash) cleaned the id with `/[^a-zA-Z0-9-]/g`, which removed the underscores, so the dashboard answered "That recording report no longer exists." (The Wire, Dec 13). The cleanup now keeps underscores (`/[^a-zA-Z0-9_-]/g`). Any failed booking with an id of this form was affected; ids made from `uuid4()[:8]` have no underscore, which is why it worked before for some.
 
+- Legend explains strikethrough (dashboard v20261213c): the Guide colors legend ends with a struck-through "Clash (connection booked)" entry (hover says why), matching `.prog-block.clash`.
+
 ## Naming 24/7 captures
 - `mac/identify_episodes.py --show "Everybody Loves Raymond" --folder DIR [--apply]`: for episode videos with no guide data. It listens to each video (faster-whisper, installed once with `pip3 install faster-whisper`, runs on the Mac), matches the speech to the TMDb and OMDb plot summaries of every episode of the show (fetched through the dashboard), and prints the best match with the next closest. It is a GUESS: only a confident match (best clearly ahead of the runner-up) is filed in Plex, and only with `--apply`; unsure ones stay put, and `--accept "2026-11-22_0808=S02E15"` adds one you checked by eye. Transcripts are kept in `DIR/.transcripts` and reused. The owner wants Raymond in Plex only when an episode can be identified.
 
