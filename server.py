@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261212b"
+VERSION = "v20261213b"
 
 app = Flask(__name__)
 
@@ -19358,12 +19358,12 @@ async function loadRecordingHealth() {
         : (isCancelled ? 'Cancelled by you' : (isActive ? (timing || label) : 'CRITICAL · ' + (timing || label)));
       const action = !isGood && !isActive && !isCancelled ? (retry
         ? `<span style="color:#86efac;font-size:11px;font-weight:700;white-space:nowrap;">✓ Re-record queued</span>`
-        : `<button class="btn btn-sm" style="background:#1d4ed8;color:#dbeafe;white-space:nowrap;" onclick="rerecordFromHealth('${String(r.rec_id || '').replace(/[^a-zA-Z0-9-]/g,'')}',this)">↻ Find re-record</button>`) : '';
+        : `<button class="btn btn-sm" style="background:#1d4ed8;color:#dbeafe;white-space:nowrap;" onclick="rerecordFromHealth('${String(r.rec_id || '').replace(/[^a-zA-Z0-9_-]/g,'')}',this)">↻ Find re-record</button>`) : '';
       return `<tr>
         <td class="title-cell">${esc(r.title || 'Untitled')}${r.episode_title ? `<br><span style="font-size:11px;color:#64748b;font-weight:400;">S${esc(r.season_num || '?')}E${esc(r.episode_num || '?')} · ${esc(r.episode_title)}</span>` : ''}</td>
         <td class="ch-cell">${esc(r.channel || '')}</td>
         <td class="time-cell">${esc(when)}</td>
-        <td style="font-size:12px;color:${color};font-weight:700;white-space:nowrap;">${esc(compactResult)}${score ? `<span title="${esc(score.detail)}" style="display:inline-block;background:${score.color};color:#101010;border-radius:4px;padding:2px 5px;margin-left:5px;font-size:10px;">${score.score}</span>` : ''}</td>
+        <td style="font-size:12px;color:${color};font-weight:700;white-space:normal;min-width:240px;max-width:560px;">${esc(compactResult)}${score ? `<span title="${esc(score.detail)}" style="display:inline-block;background:${score.color};color:#101010;border-radius:4px;padding:2px 5px;margin-left:5px;font-size:10px;">${score.score}</span>` : ''}</td>
         <td class="act-cell">${action}${technical ? `<details><summary style="cursor:pointer;color:#93c5fd;font-size:11px;white-space:nowrap;">Log</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto;margin-top:7px;padding:9px;background:#111827;border:1px solid #263247;border-radius:5px;color:#cbd5e1;font-size:11px;line-height:1.35;min-width:360px;">${esc(technical)}</pre></details>` : ''}</td>
       </tr>`;
     }).join('');
@@ -19484,8 +19484,8 @@ async function loadIncompletePlexCopies() {
           <div style="font-size:12px;color:#fbbf24;margin-top:5px;">${esc(detail)}${c.height ? ` · ${esc(c.height)}p` : ''}</div>
           <div style="font-size:11px;color:#64748b;margin-top:3px;">${esc(c.channel || '')} · ${esc(c.file_name || '')}</div>
         </div>
-        <button class="btn btn-sm" style="background:#1d4ed8;color:#dbeafe;" onclick="scheduleIncompleteRerecord('${String(c.rec_id || '').replace(/[^a-zA-Z0-9-]/g,'')}',this)">↻ Schedule best re-record</button>
-        <button class="btn btn-sm" style="background:#7f1d1d;color:#fecaca;" onclick="trashIncompletePlexCopy('${String(c.rec_id || '').replace(/[^a-zA-Z0-9-]/g,'')}')">🗑 Move to Trash</button>
+        <button class="btn btn-sm" style="background:#1d4ed8;color:#dbeafe;" onclick="scheduleIncompleteRerecord('${String(c.rec_id || '').replace(/[^a-zA-Z0-9_-]/g,'')}',this)">↻ Schedule best re-record</button>
+        <button class="btn btn-sm" style="background:#7f1d1d;color:#fecaca;" onclick="trashIncompletePlexCopy('${String(c.rec_id || '').replace(/[^a-zA-Z0-9_-]/g,'')}')">🗑 Move to Trash</button>
       </div>`;
     }).join('');
   } catch (err) {

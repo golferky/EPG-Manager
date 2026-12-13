@@ -7781,6 +7781,19 @@ class RestoreCancelledTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT status FROM recordings WHERE rec_id='a'").fetchone()[0], "cancelled")
 
 
+class RecordingIdButtonsTests(unittest.TestCase):
+    """Booking ids look like rec_1795819151864_10243; a button must send them whole."""
+
+    def test_the_health_buttons_keep_underscores_in_the_id(self):
+        html = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertNotIn("[^a-zA-Z0-9-]", html)                     # this stripped the underscores and broke the id
+        self.assertGreaterEqual(html.count("[^a-zA-Z0-9_-]"), 3)    # Find re-record, Schedule best re-record, Move to Trash
+        import re, subprocess
+        cleaned = subprocess.run(["node", "-e", "console.log('rec_1795819151864_10243'.replace(/[^a-zA-Z0-9_-]/g,''))"],
+                                 capture_output=True, text=True).stdout.strip()
+        self.assertEqual(cleaned, "rec_1795819151864_10243")
+
+
 class AvoidChannelsTests(unittest.TestCase):
     """The "Channels to avoid" card: automatic booking skips a channel for a while, then it comes back by itself."""
 
