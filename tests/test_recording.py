@@ -7781,6 +7781,12 @@ class RestoreCancelledTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT status FROM recordings WHERE rec_id='a'").fetchone()[0], "cancelled")
 
 
+class GuideLegendClashTests(unittest.TestCase):
+    def test_legend_explains_struck_through_airings(self):
+        html = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertIn("Clash (connection booked)", html)
+
+
 class RecordingIdButtonsTests(unittest.TestCase):
     """Booking ids look like rec_1795819151864_10243; a button must send them whole."""
 

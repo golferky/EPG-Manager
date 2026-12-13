@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261213b"
+VERSION = "v20261213c"
 
 app = Flask(__name__)
 
@@ -14005,7 +14005,7 @@ tr:hover td{background:#141414;}
     <span class="guide-legend-item"><i class="guide-legend-swatch" style="background:#2a1212;border-left-color:#ef4444;"></i>News</span>
     <span class="guide-legend-item"><i class="guide-legend-swatch" style="background:#170f2e;border-left-color:#8b5cf6;"></i>Docs</span>
     <span class="guide-legend-item"><i class="guide-legend-swatch" style="background:#25102a;border-left-color:#ec4899;"></i>Reality</span>
-    <span style="color:#a78bfa;">━━ Plex</span><span style="color:#ef4444;">● Recording</span><span style="color:#f59e0b;">◷ Scheduled</span>
+    <span style="color:#a78bfa;">━━ Plex</span><span style="color:#ef4444;">● Recording</span><span style="color:#f59e0b;">◷ Scheduled</span><span style="color:#94a3b8;text-decoration:line-through;" title="The channel carries it, but the streaming connection it needs is already booked then">Clash (connection booked)</span>
   </div>
   <!-- Compact storage bar -->
   <div id="storage-bar" style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;padding:6px 4px;font-size:12px;color:#64748b;border-bottom:1px solid #1e293b;margin-bottom:6px;"></div>
