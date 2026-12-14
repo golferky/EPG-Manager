@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261214a"
+VERSION = "v20261214b"
 
 app = Flask(__name__)
 
@@ -12903,8 +12903,64 @@ def api_recording_plan():
                            and o['start_ts'] < item['stop_ts'] and o['stop_ts'] > item['start_ts']]
             item['conflict'] = len(overlapping) > capacity.get(item['provider'], 1)
     items.extend(_plan_capture_items(day_start, day_end, show_all))      # 24/7 captures use the PrimeStreams connection too
+    items.extend(_plan_expected_capture_items(day_start, day_end, items))   # where 24/7 would capture if the recorder is idle
     return jsonify({'ok': True, 'date': day.isoformat(), 'day_start': day_start, 'day_end': day_end,
                     'capacity': capacity, 'items': items})
+
+
+def _plan_expected_capture_items(day_start, day_end, items, now=None, fcfg=None):
+    """Dashed planner blocks for the free PrimeStreams stretches where the chosen 24/7 channel would capture if the
+    recorder is idle (the owner asked on Dec 14 for a planner that shows what is going to happen, not only what did).
+
+    A stretch is free from now on when no PrimeStreams booking is running or starts within the capture margin and no
+    capture is running; it must be at least ``filler_min_minutes`` long.  It is a likely slot, never a promise: a capture
+    starts only when the recorder asks, and it always lets go for a booking.  Nothing here is booked or changes anything.
+    """
+    now = time.time() if now is None else now
+    fcfg = fcfg or _filler_config()
+    if not fcfg['filler_enabled'] or not fcfg['filler_channels'] or not _primestreams_enabled():
+        return []
+    lo, hi = max(now, day_start), day_end
+    if hi - lo < float(fcfg['filler_min_minutes']) * 60:
+        return []
+    margin = float(fcfg['filler_margin_minutes']) * 60
+    busy = [(float(i['start_ts']) - margin, float(i['stop_ts'])) for i in items
+            if i.get('provider') == 'primestreams' and not i.get('capture')
+            and i.get('status') in ('queued', 'scheduled', 'agent_claimed', 'preflight', 'waiting', 'recording')]
+    # Bookings that start on an earlier or later day still hold the connection across midnight.
+    try:
+        conn = sqlite3.connect(_guide_db_path(), timeout=5)
+        rows = conn.execute(
+            "SELECT start_ts, stop_ts FROM recordings WHERE COALESCE(stream_provider,'primestreams')='primestreams' "
+            "AND status IN ('queued','scheduled','agent_claimed','preflight','waiting','recording') AND stop_ts>? AND start_ts<?",
+            (lo, hi + margin)).fetchall()
+        running = conn.execute("SELECT start_ts, until_ts FROM filler_captures WHERE status='running'").fetchall()
+        conn.close()
+    except sqlite3.Error:
+        return []
+    busy += [(float(a) - margin, float(b)) for a, b in rows]
+    busy += [(float(a), float(b)) for a, b in running if a and b]
+    busy.sort()
+    free, cursor = [], lo
+    for a, b in busy:
+        if a > cursor:
+            free.append((cursor, min(a, hi)))
+        cursor = max(cursor, b)
+        if cursor >= hi:
+            break
+    if cursor < hi:
+        free.append((cursor, hi))
+    show = str((fcfg['filler_channels'][0] or {}).get('show') or (fcfg['filler_channels'][0] or {}).get('channel') or 'capture')
+    channel = str((fcfg['filler_channels'][0] or {}).get('channel') or '')
+    out = []
+    for n, (a, b) in enumerate(free):
+        if b - a < float(fcfg['filler_min_minutes']) * 60:
+            continue
+        out.append({'id': 'cap-expected-%d' % n, 'title': '24/7 ' + show + ' (if idle)', 'channel': channel,
+                    'start_ts': a, 'stop_ts': b, 'status': 'capture', 'provider': 'primestreams', 'film': False,
+                    'reason': 'expected: the recorder will capture here if it is idle and nothing needs PrimeStreams',
+                    'conflict': False, 'capture': True, 'expected': True})
+    return out
 
 
 def _plan_capture_items(day_start, day_end, show_all=False, now=None):
@@ -15505,6 +15561,7 @@ function plannerMove(days) {
   loadPlanner();
 }
 function plannerColor(it) {
+  if (it.expected) return '#0f766e33';
   if (it.capture) return '#0f766e';
   if (it.status === 'failed' || it.status === 'error') return '#7f1d1d';
   if (it.status === 'missed') return '#52525b';
@@ -15716,7 +15773,7 @@ async function loadPlanner() {
         if (it.conflict) conflicts++;
         const tip = it.title + ' · ' + it.channel + ' · ' + t0 + ' to ' + t1 + ' · ' + it.status + (it.reason ? ' · ' + it.reason : '');
         html += '<div title="' + esc(tip) + '" data-id="' + esc(it.id) + '" style="position:absolute;top:' + (2 + it.row * 42) + 'px;height:38px;left:' + left + '%;width:' + width + '%;overflow:hidden;box-sizing:border-box;'
-          + 'background:' + plannerColor(it) + ';cursor:pointer;border:' + (it.conflict ? '2px solid #f87171' : '1px solid #00000066') + ';border-radius:4px;padding:2px 4px;font-size:10px;line-height:1.25;color:#f1f5f9;white-space:nowrap;cursor:default;">'
+          + 'background:' + plannerColor(it) + ';cursor:pointer;border:' + (it.conflict ? '2px solid #f87171' : (it.expected ? '1px dashed #2dd4bf' : '1px solid #00000066')) + ';border-radius:4px;padding:2px 4px;font-size:10px;line-height:1.25;color:#f1f5f9;white-space:nowrap;cursor:default;">'
           + '<b>' + esc(it.title) + '</b><br>' + esc(it.channel) + ' ' + t0 + '</div>';
       });
       html += '</div></div>';
@@ -15726,8 +15783,8 @@ async function loadPlanner() {
       const el = e.target.closest('[data-id]');
       if (el) plannerSelect(el.getAttribute('data-id'));
     };
-    const booked = d.items.filter(i => !i.capture).length, caps = d.items.length - booked;
-    document.getElementById('planner-note').textContent = booked + ' planned recording' + (booked === 1 ? '' : 's') + (caps ? ' · ' + caps + ' automatic 24/7 capture' + (caps === 1 ? '' : 's') + ' (teal)' : '') + (conflicts ? ' · ' + conflicts + ' clash' + (conflicts === 1 ? '' : 'es') : '');
+    const booked = d.items.filter(i => !i.capture).length, expected = d.items.filter(i => i.expected).length, caps = d.items.length - booked - expected;
+    document.getElementById('planner-note').textContent = booked + ' planned recording' + (booked === 1 ? '' : 's') + (caps ? ' · ' + caps + ' automatic 24/7 capture' + (caps === 1 ? '' : 's') + ' (teal)' : '') + (expected ? ' · ' + expected + ' free stretch' + (expected === 1 ? '' : 'es') + ' where 24/7 would capture if idle (dashed)' : '') + (conflicts ? ' · ' + conflicts + ' clash' + (conflicts === 1 ? '' : 'es') : '');
   } catch (e) { box.innerHTML = '<div class="empty">Could not load the planner.</div>'; }
 }
 

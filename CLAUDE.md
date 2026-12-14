@@ -157,6 +157,8 @@ Read this first. It records how the owner's machines are set up and how changes 
 
 - Planner shows past, current and future by default (dashboard v20261214a): the "Show finished and failed" box starts ticked (`#planner-all`, `all=1`), so a day shows what ran, what is recording and what is queued; untick it for upcoming only.
 
+- Planner shows where 24/7 would capture (dashboard v20261214b): `_plan_expected_capture_items` adds dashed teal blocks (`expected: true`, `capture: true`, id `cap-expected-N`, title "24/7 <show> (if idle)") on the PrimeStreams row for every FUTURE free stretch of at least `filler_min_minutes` (no PrimeStreams booking running or starting within `filler_margin_minutes`, no capture running; an Eaglecast booking does not matter), only while automatic capture is on with a channel chosen and PrimeStreams is on. It is a likely slot, never a promise (a capture starts only when the recorder asks and always yields), books nothing, and the Planner note counts them separately.
+
 ## Naming 24/7 captures
 - `mac/identify_episodes.py --show "Everybody Loves Raymond" --folder DIR [--apply]`: for episode videos with no guide data. It listens to each video (faster-whisper, installed once with `pip3 install faster-whisper`, runs on the Mac), matches the speech to the TMDb and OMDb plot summaries of every episode of the show (fetched through the dashboard), and prints the best match with the next closest. It is a GUESS: only a confident match (best clearly ahead of the runner-up) is filed in Plex, and only with `--apply`; unsure ones stay put, and `--accept "2026-11-22_0808=S02E15"` adds one you checked by eye. Transcripts are kept in `DIR/.transcripts` and reused. The owner wants Raymond in Plex only when an episode can be identified.
 
