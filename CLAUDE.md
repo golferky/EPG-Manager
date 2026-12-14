@@ -153,6 +153,8 @@ Read this first. It records how the owner's machines are set up and how changes 
 
 - Legend explains strikethrough (dashboard v20261213c): the Guide colors legend ends with a struck-through "Clash (connection booked)" entry (hover says why), matching `.prog-block.clash`.
 
+- Eaglecast recordings no longer keep Raymond off PrimeStreams (recorder v20261214a): the recorder asked for a 24/7 capture only when NOTHING was recording (`not active`), so Mr. Holmes (Eaglecast, Dec 14 4 AM to 7 AM) held Raymond off the free PrimeStreams connection for hours. It now asks whenever a recording slot is free (`filler_may_ask(active, max_workers)`); the dashboard still decides (`_filler_window` refuses an opening while a PrimeStreams booking runs or starts within the margin, `_filler_yield_for_booking` stops a running capture). Needs `mac/safe_restart.sh --pull --timeout 14400` on the Mac mini.
+
 ## Naming 24/7 captures
 - `mac/identify_episodes.py --show "Everybody Loves Raymond" --folder DIR [--apply]`: for episode videos with no guide data. It listens to each video (faster-whisper, installed once with `pip3 install faster-whisper`, runs on the Mac), matches the speech to the TMDb and OMDb plot summaries of every episode of the show (fetched through the dashboard), and prints the best match with the next closest. It is a GUESS: only a confident match (best clearly ahead of the runner-up) is filed in Plex, and only with `--apply`; unsure ones stay put, and `--accept "2026-11-22_0808=S02E15"` adds one you checked by eye. Transcripts are kept in `DIR/.transcripts` and reused. The owner wants Raymond in Plex only when an episode can be identified.
 

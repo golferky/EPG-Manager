@@ -518,3 +518,16 @@ class EpisodeListTests(unittest.TestCase):
         self.assertEqual((listed[0]["state"], listed[0]["code"], listed[0]["title"]), ("filed", "S03E05", "The Visit"))
         self.assertEqual((listed[1]["state"], listed[1]["code"]), ("held", ""))      # nothing known about it
         self.assertEqual(listed[2]["code"], "S04E01")                                # found by its renamed holding file
+
+
+class FillerMayAskTests(unittest.TestCase):
+    """An Eaglecast recording must not keep a 24/7 capture off the free PrimeStreams connection."""
+
+    def test_asks_while_one_recording_runs_when_a_slot_is_free(self):
+        self.assertTrue(recording_agent.filler_may_ask({"rec1": object()}, 2))
+
+    def test_asks_when_idle(self):
+        self.assertTrue(recording_agent.filler_may_ask({}, 2))
+
+    def test_does_not_ask_when_every_recording_slot_is_taken(self):
+        self.assertFalse(recording_agent.filler_may_ask({"a": object(), "b": object()}, 2))

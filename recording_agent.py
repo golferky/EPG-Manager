@@ -31,7 +31,7 @@ DEFAULT_RECORDING_TAIL_SECONDS = 45
 # Shown in the recorder's log when it connects.  Bump it with every change to the recorder,
 # the same way as the dashboard's VERSION: "v" + the date + a letter (a, b, c ...), the
 # letter starting again at "a" on a new day.
-AGENT_VERSION = "v20261211a"
+AGENT_VERSION = "v20261214a"
 TERMINAL_STATES = {
     'done', 'done_ts', 'cancelled', 'failed', 'error',
     'skipped_existing_better', 'skipped_too_short',
@@ -1939,6 +1939,17 @@ def start_job_once(api, job, cfg, active, thread_factory=threading.Thread):
     return True
 
 
+def filler_may_ask(active, max_workers):
+    """Whether the recorder may ask the dashboard for a 24/7 capture opening.
+
+    It used to ask only when NOTHING was recording, so an Eaglecast recording (Mr. Holmes, Dec 14, 4 AM to 7 AM) kept
+    Raymond off the free PrimeStreams connection for hours.  The dashboard already decides whether an opening exists
+    (it refuses one while a PrimeStreams booking is running or starts within the capture margin, and stops a running
+    capture when one needs the connection), so the recorder only needs a free recording slot to ask.
+    """
+    return len(active) < max_workers
+
+
 FILLER_ASK_SECONDS = 60
 FILLER_RECOVER_SECONDS = 600
 
@@ -2118,7 +2129,8 @@ def run_agent(cfg, once=False):
                     and time.time() - recovery_asked >= FILLER_RECOVER_SECONDS:
                 recovery_asked = time.time()
                 recovery_worker = start_filler_recovery(api, cfg)
-            if not once and not active and (filler_worker is None or not filler_worker.is_alive()) \
+            if not once and filler_may_ask(active, max_workers) \
+                    and (filler_worker is None or not filler_worker.is_alive()) \
                     and time.time() - filler_asked >= FILLER_ASK_SECONDS:
                 filler_asked = time.time()
                 filler_worker = maybe_start_filler(api, cfg)
