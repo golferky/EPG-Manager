@@ -8340,6 +8340,41 @@ class FillerEpisodeListAndPlannerTests(unittest.TestCase):
         self.assertEqual(item["stop_ts"], 4000.0)
         self.assertIn("capturing now", item["reason"])
 
+    def _expected(self, bookings=(), running=None, now=1000.0, enabled=True, day=(0, 86400)):
+        conn = sqlite3.connect(self.db)
+        conn.execute("CREATE TABLE IF NOT EXISTS recordings (rec_id TEXT, start_ts REAL, stop_ts REAL, status TEXT, stream_provider TEXT)")
+        for n, (a, b, provider) in enumerate(bookings):
+            conn.execute("INSERT INTO recordings VALUES (?,?,?,?,?)", ("r%d" % n, a, b, "queued", provider))
+        if running:
+            conn.execute("INSERT INTO filler_captures (channel, show, start_ts, until_ts, status) VALUES ('C','S',?,?,'running')", running)
+        conn.commit(); conn.close()
+        fcfg = {"filler_enabled": enabled, "filler_channels": [{"channel_id": "1", "channel": "EVERYBODY LOVES RAYMOND",
+                "show": "Everybody Loves Raymond"}], "filler_margin_minutes": 8, "filler_min_minutes": 50, "filler_max_minutes": 150}
+        items = [{"provider": p, "status": "queued", "start_ts": a, "stop_ts": b} for a, b, p in bookings]
+        with mock.patch.object(server, "_primestreams_enabled", return_value=True):
+            return server._plan_expected_capture_items(day[0], day[1], items, now=now, fcfg=fcfg)
+
+    def test_free_primestreams_stretches_show_as_expected_captures(self):
+        # a booking from 7200 to 10800: free from now (1000) until 8 minutes before it, and again after it ends
+        out = self._expected(bookings=[(7200.0, 10800.0, "primestreams")])
+        self.assertEqual([(i["start_ts"], i["stop_ts"]) for i in out], [(1000.0, 7200.0 - 480), (10800.0, 86400)])
+        self.assertTrue(all(i["expected"] and i["capture"] and i["provider"] == "primestreams" for i in out))
+        self.assertIn("Everybody Loves Raymond", out[0]["title"])
+
+    def test_an_eaglecast_booking_does_not_take_the_primestreams_stretch(self):
+        out = self._expected(bookings=[(7200.0, 10800.0, "eaglecast")])
+        self.assertEqual([(i["start_ts"], i["stop_ts"]) for i in out], [(1000.0, 86400)])
+
+    def test_stretches_shorter_than_the_minimum_are_left_out(self):
+        out = self._expected(bookings=[(1000.0 + 600 + 480, 20000.0, "primestreams")])     # only 10 minutes free before it
+        self.assertEqual([(i["start_ts"], i["stop_ts"]) for i in out], [(20000.0, 86400)])
+
+    def test_a_running_capture_is_not_drawn_over_and_nothing_is_drawn_when_off_or_in_the_past(self):
+        out = self._expected(running=(500.0, 9500.0))
+        self.assertEqual([(i["start_ts"], i["stop_ts"]) for i in out], [(9500.0, 86400)])
+        self.assertEqual(self._expected(enabled=False), [])
+        self.assertEqual(self._expected(now=200000.0), [])        # the whole day is over
+
     def test_finish_stores_the_episode_list_and_history_returns_it(self):
         import tempfile        # its own database, with the column
         db = os.path.join(tempfile.mkdtemp(), "g.db")
