@@ -7787,6 +7787,12 @@ class GuideLegendClashTests(unittest.TestCase):
         self.assertIn("Clash (connection booked)", html)
 
 
+class PlannerShowsEverythingTests(unittest.TestCase):
+    def test_planner_starts_with_finished_and_failed_shown(self):
+        html = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertIn('id="planner-all" checked', html)
+
+
 class RecordingIdButtonsTests(unittest.TestCase):
     """Booking ids look like rec_1795819151864_10243; a button must send them whole."""
 
