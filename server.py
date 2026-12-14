@@ -30,7 +30,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261213c"
+VERSION = "v20261214a"
 
 app = Flask(__name__)
 
@@ -14523,7 +14523,7 @@ tr:hover td{background:#141414;}
       <button class="btn btn-ghost btn-sm" onclick="plannerToday()">Today</button>
       <button class="btn btn-ghost btn-sm" onclick="plannerMove(1)">Day ▶</button>
       <input type="date" id="planner-date" onchange="loadPlanner()" style="background:#1a1a1a;border:1px solid #2d2d2d;border-radius:6px;color:#e2e8f0;padding:5px 8px;font-size:13px;">
-      <label style="font-size:12px;color:#94a3b8;"><input type="checkbox" id="planner-all" onchange="loadPlanner()"> Show finished and failed too</label>
+      <label style="font-size:12px;color:#94a3b8;"><input type="checkbox" id="planner-all" checked onchange="loadPlanner()"> Show finished and failed (untick for upcoming only)</label>
       <span id="planner-note" style="font-size:12px;color:#64748b;"></span>
     </div>
     <div id="planner-grid" style="overflow-x:auto;"></div>
