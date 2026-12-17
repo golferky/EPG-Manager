@@ -3198,10 +3198,20 @@ class MovieSeverityFlowTests(ShortRecordingFlowTests):
         self.assertEqual(kwargs['result']['severity'], 'critical')
         self.assertEqual(kwargs['result']['late_start_seconds'], 120)
 
-    def test_a_film_ninety_seconds_short_is_critical(self):
+    def test_a_film_ninety_seconds_short_is_held_for_review_not_critical(self):
         archive, preserve = self._run(135.5)
         preserve.assert_called_once()
+        self.assertEqual(preserve.call_args.kwargs.get('label'), 'REVIEW')
+        kwargs = archive.call_args.kwargs
+        self.assertEqual(kwargs['result']['severity'], 'review')
+        self.assertEqual(kwargs['result']['review']['state'], 'pending')
+        self.assertTrue(kwargs['message'].startswith('Needs your review:'))
+
+    def test_a_film_three_minutes_short_is_still_critical(self):
+        archive, preserve = self._run(134)
+        preserve.assert_called_once()
         self.assertEqual(archive.call_args.kwargs['result']['severity'], 'critical')
+        self.assertIn('ended early', archive.call_args.kwargs['message'])
 
     def test_a_film_on_time_with_a_few_blips_is_minor_and_goes_to_plex(self):
         archive, preserve = self._run(138, damage=4)
@@ -3963,3 +3973,73 @@ class IMessageNoticeTests(unittest.TestCase):
         self.assertEqual(recording_agent.deliver_notices(api, {"imessage_to": "+15551230000"}, self._runner(calls)), 1)
         self.assertEqual(api.acked, ["1"])
         self.assertIn("24/7 capture status", calls[0][-1])
+
+
+class FilmReviewAgentTests(unittest.TestCase):
+    """A film a minute or two short is held for review, never filed by itself (recorder v20261217a)."""
+
+    def _cfg(self, root):
+        plex = Path(root) / "Movies"
+        plex.mkdir()
+        return {"plex_path": str(plex), "plex_mount_marker": ""}, plex
+
+    def test_filing_an_approved_film_copies_it_and_keeps_the_held_file_in_approved(self):
+        root = tempfile.mkdtemp()
+        cfg, plex = self._cfg(root)
+        held = Path(root) / "Incomplete Recordings"
+        held.mkdir()
+        src = held / "The Flash - REVIEW - 2026-12-16_0354.mp4"
+        src.write_bytes(b"x" * 1000)
+        api = mock.Mock()
+        api.reviews.return_value = [{"id": "r1", "title": "The Flash", "year": "2023", "file": str(src)}]
+        with mock.patch.object(recording_agent, "plex_mount_available", return_value=True):
+            self.assertEqual(recording_agent.file_reviewed_recordings(api, cfg), 1)
+        self.assertTrue((plex / "The Flash (2023)" / "The Flash.mp4").is_file())
+        self.assertTrue((held / "Approved" / src.name).is_file())
+        self.assertFalse(src.exists())
+        self.assertTrue(api.review_done.call_args[0][1])
+
+    def test_it_refuses_when_plex_already_has_the_film(self):
+        root = tempfile.mkdtemp()
+        cfg, plex = self._cfg(root)
+        src = Path(root) / "a.mp4"
+        src.write_bytes(b"x")
+        api = mock.Mock()
+        api.reviews.return_value = [{"id": "r2", "title": "The Flash", "year": "2023", "file": str(src)}]
+        with mock.patch.object(recording_agent, "plex_mount_available", return_value=True), \
+             mock.patch.object(recording_agent, "find_movie_candidates", return_value=[plex / "x.mp4"]):
+            self.assertEqual(recording_agent.file_reviewed_recordings(api, cfg), 0)
+        self.assertFalse(api.review_done.call_args[0][1])
+        self.assertTrue(src.exists())
+
+    def test_it_refuses_when_the_held_file_is_missing(self):
+        cfg, _ = self._cfg(tempfile.mkdtemp())
+        api = mock.Mock()
+        api.reviews.return_value = [{"id": "r3", "title": "X", "year": "", "file": "/nope/x.mp4"}]
+        self.assertEqual(recording_agent.file_reviewed_recordings(api, cfg), 0)
+        self.assertFalse(api.review_done.call_args[0][1])
+
+    def test_only_a_small_shortfall_is_a_review_case(self):
+        self.assertEqual(recording_agent.recording_missing_seconds({"duration": 8760}, 0, 8820, movie=True), 0)   # 60 s: fine
+        self.assertEqual(recording_agent.recording_missing_seconds({"duration": 8700}, 0, 8820, movie=True), 120)
+        self.assertLessEqual(120, recording_agent.MOVIE_REVIEW_MAX_MISSING_SECONDS)
+        self.assertGreater(recording_agent.recording_missing_seconds({"duration": 8000}, 0, 8820, movie=True),
+                           recording_agent.MOVIE_REVIEW_MAX_MISSING_SECONDS)
+
+    def test_hold_for_review_reports_a_failed_job_without_ended_early_and_keeps_it_out_of_plex(self):
+        quality = {}
+        saved = Path(tempfile.mkdtemp()) / "The Flash - REVIEW - 2026-12-16_0354.mp4"
+        job = {"id": "r9", "title": "The Flash", "start_ts": 0, "stop_ts": 8820}
+        with mock.patch.object(recording_agent, "preserve_incomplete_recording", return_value=saved) as keep, \
+             mock.patch.object(recording_agent, "archive_terminal_result") as archive, \
+             mock.patch.object(recording_agent, "discard_failed_media"):
+            recording_agent.hold_for_review(mock.Mock(), job, {}, Path("a.mp4"), Path("a.ts"), Path("a.log"),
+                                            {"duration": 8730}, 90, quality)
+        self.assertEqual(keep.call_args.kwargs.get("label"), "REVIEW")
+        args, kwargs = archive.call_args
+        self.assertEqual(args[2:3], ("failed",) if False else args[2:3])
+        self.assertEqual(args[2], "failed")
+        message = kwargs["message"]
+        self.assertTrue(message.startswith(recording_agent.REVIEW_REASON_PREFIX))
+        self.assertNotIn("ended early", message.lower())
+        self.assertEqual(quality["review"]["state"], "pending")

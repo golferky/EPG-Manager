@@ -31,7 +31,7 @@ DEFAULT_RECORDING_TAIL_SECONDS = 45
 # Shown in the recorder's log when it connects.  Bump it with every change to the recorder,
 # the same way as the dashboard's VERSION: "v" + the date + a letter (a, b, c ...), the
 # letter starting again at "a" on a new day.
-AGENT_VERSION = "v20261214a"
+AGENT_VERSION = "v20261217a"
 TERMINAL_STATES = {
     'done', 'done_ts', 'cancelled', 'failed', 'error',
     'skipped_existing_better', 'skipped_too_short',
@@ -133,6 +133,14 @@ class AgentAPI:
     def notices(self):
         """The notices the dashboard has waiting to be sent to the owner's phone."""
         return self._request('GET', '/epg-web/api/agent/notices').get('notices') or []
+
+    def reviews(self):
+        """Films the owner marked OK that still have to be filed in Plex."""
+        return self._request('GET', '/epg-web/api/agent/reviews').get('reviews') or []
+
+    def review_done(self, rec_id, ok, message, plex_path=''):
+        return self._request('POST', '/epg-web/api/agent/reviews/done',
+                             {'id': rec_id, 'ok': bool(ok), 'message': message, 'plex_path': plex_path})
 
     def notices_sent(self, ids):
         return self._request('POST', '/epg-web/api/agent/notices/ack', {'ids': list(ids)})
@@ -366,6 +374,11 @@ SHORT_RECORDING_FRACTION = 0.04
 # than half a minute after the scheduled one, means part of the film is missing.  TV keeps the looser rule above.
 MOVIE_MAX_MISSING_SECONDS = 60
 MOVIE_MAX_LATE_START_SECONDS = 30
+# A film that is only a little past that limit (a minute or two short, started on time) is not thrown away as a failure
+# and not filed by itself either: it is held on the QNAP and the owner decides (mark OK to add it to Plex, or bad to re-record).
+MOVIE_REVIEW_MAX_MISSING_SECONDS = 120
+REVIEW_REASON_PREFIX = 'Needs your review:'
+REVIEW_POLL_SECONDS = 60
 
 
 def log_preflight_timing(job, steps, preflight_began, capture_began):
@@ -1092,6 +1105,68 @@ def preserve_incomplete_recording(source, cfg, title, start_ts, progress_callbac
     return _verified_copy(source, destination_root / filename, progress_callback)
 
 
+def hold_for_review(api, job, cfg, mp4_path, ts_path, log_path, recorded_probe, missing_seconds, quality):
+    """A film a minute or two short that is otherwise clean: save it on the QNAP (never in Plex) and ask the owner.
+
+    The dashboard shows it as "needs your review" with two buttons.  It is reported as a failed job so it never reaches
+    Plex by itself, but the message does not say "ended early", so no automatic re-record is queued for it."""
+    expected_minutes = (job['stop_ts'] - job['start_ts']) / 60
+    actual_minutes = recorded_probe['duration'] / 60
+    message = (f'{REVIEW_REASON_PREFIX} {actual_minutes:.0f} of {expected_minutes:.0f} min captured '
+               f'(about {missing_seconds:.0f} s short, otherwise clean). It is not in Plex until you mark it OK')
+    saved = None
+    try:
+        saved = preserve_incomplete_recording(mp4_path, cfg, job['title'], job['start_ts'], label='REVIEW')
+        message += f'; saved to QNAP: {saved.name}'
+    except Exception as exc:
+        quality['incomplete_save_error'] = str(exc)
+        message += '; kept on Mac because QNAP save failed'
+    quality.update({'severity': 'review', 'decision': 'needs review', 'recorded': recorded_probe,
+                    'review': {'state': 'pending', 'missing_seconds': round(missing_seconds),
+                               'held_path': str(saved or mp4_path)}})
+    archive_terminal_result(api, job, 'failed', log_path, message=message, file=str(saved or mp4_path),
+                            quality_decision='needs review', result=quality)
+    if saved:
+        discard_failed_media(ts_path, mp4_path)
+    print(f'[review] {job["title"]}: {message}', flush=True)
+
+
+def file_reviewed_recordings(api, cfg):
+    """File the films the owner marked OK into Plex.  Returns how many were filed.
+
+    Refuses (and says why on the dashboard) when the held file is missing, Plex is not mounted, or Plex already has
+    the film.  The held file is moved to an ``Approved`` folder beside it, never deleted."""
+    filed = 0
+    for item in api.reviews():
+        job_id, title, year = item.get('id'), str(item.get('title') or ''), str(item.get('year') or '').strip()[:4]
+        source = Path(str(item.get('file') or ''))
+        library_root = cfg['plex_path']
+        problem = ''
+        if not source.is_file():
+            problem = 'the held file was not found'
+        elif not plex_mount_available(library_root, cfg.get('plex_mount_marker', '')):
+            problem = 'Plex is not mounted on the Mac mini'
+        elif find_movie_candidates(cfg, library_root, title, year):
+            problem = 'Plex already has a copy of this film'
+        if problem:
+            api.review_done(job_id, False, f'Could not add it to Plex: {problem}')
+            print(f'[review] {title}: {problem}', file=sys.stderr, flush=True)
+            continue
+        try:
+            destination = verified_transfer(source, library_root, title, None, year=year)
+            approved = source.parent / 'Approved'
+            approved.mkdir(exist_ok=True)
+            os.replace(source, approved / source.name)
+        except Exception as exc:
+            api.review_done(job_id, False, f'Could not add it to Plex: {exc}')
+            print(f'[review] {title}: {exc}', file=sys.stderr, flush=True)
+            continue
+        api.review_done(job_id, True, 'Added to Plex after your review', plex_path=str(destination))
+        print(f'[review] {title} approved and filed in Plex', flush=True)
+        filed += 1
+    return filed
+
+
 def plex_mount_available(plex_root, marker=''):
     root = Path(plex_root)
     if not root.is_dir():
@@ -1675,7 +1750,10 @@ def process_job(api, job, cfg, adopt=None):
     quality['late_start_seconds'] = round(late_seconds)
     started_late = is_movie and late_seconds > MOVIE_MAX_LATE_START_SECONDS
     missing_seconds = recording_missing_seconds(recorded_probe, job['start_ts'], job['stop_ts'], movie=is_movie)
-    if missing_seconds or started_late or incomplete_for_scheduled_window(
+    near_miss = bool(is_movie and not private_film and missing_seconds and not started_late
+                     and missing_seconds <= MOVIE_REVIEW_MAX_MISSING_SECONDS
+                     and not incomplete_for_scheduled_window(recorded_probe, job['start_ts'], job['stop_ts']))
+    if (missing_seconds and not near_miss) or started_late or incomplete_for_scheduled_window(
             recorded_probe, job['start_ts'], job['stop_ts']):
         expected_minutes = (job['stop_ts'] - job['start_ts']) / 60
         actual_minutes = recorded_probe['duration'] / 60
@@ -1751,6 +1829,9 @@ def process_job(api, job, cfg, adopt=None):
                 return
             if damage:
                 decision = f'{decision}; {damage} minor video errors'
+    if near_miss:
+        hold_for_review(api, job, cfg, mp4_path, ts_path, log_path, recorded_probe, missing_seconds, quality)
+        return
     final_incomplete_copy = bool(final_existing_probe and incomplete_for_scheduled_window(
         final_existing_probe, job['start_ts'], job['stop_ts']
     ))
@@ -2082,6 +2163,7 @@ def run_agent(cfg, once=False):
     filler_worker, filler_asked = None, 0.0
     recovery_worker, recovery_asked = None, 0.0
     notices_asked = 0.0
+    reviews_asked = 0.0
     adopted, paused_polls = False, 0
 
     def adopt_now():
@@ -2125,6 +2207,12 @@ def run_agent(cfg, once=False):
                     deliver_notices(api, cfg)
                 except Exception as exc:               # a notice problem never stops a recording
                     print(f'[notify] {exc}', file=sys.stderr, flush=True)
+            if not once and time.time() - reviews_asked >= REVIEW_POLL_SECONDS:
+                reviews_asked = time.time()
+                try:
+                    file_reviewed_recordings(api, cfg)
+                except Exception as exc:               # a review problem never stops a recording
+                    print(f'[review] {exc}', file=sys.stderr, flush=True)
             if not once and (recovery_worker is None or not recovery_worker.is_alive()) \
                     and time.time() - recovery_asked >= FILLER_RECOVER_SECONDS:
                 recovery_asked = time.time()
