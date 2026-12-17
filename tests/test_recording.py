@@ -9228,3 +9228,22 @@ class CommercialFilmRecordTests(unittest.TestCase):
                           [("Joe Kidd", "a", "SundanceTV HD", s_, e_, ""), ("Joe Kidd", "b", "MGM+ Hits HD", s_, e_, "")],
                           {"a", "b"})
         self.assertEqual([a["commercial_free"] for a in out[0]["airings"]], [False, True])
+
+
+class FilmFinderEverythingTests(unittest.TestCase):
+    def test_an_actor_search_includes_directed_films_and_no_cap_of_eighty(self):
+        credits = {"cast": [{"id": n, "title": f"Act {n}", "release_date": "1990-01-01", "popularity": n} for n in range(150)],
+                   "crew": [{"id": 900, "title": "Directed", "release_date": "1995-01-01", "popularity": 1, "job": "Director"},
+                            {"id": 901, "title": "Edited", "release_date": "1995-01-01", "popularity": 1, "job": "Editor"},
+                            {"id": 5, "title": "Act 5", "release_date": "1990-01-01", "popularity": 5, "job": "Director"}]}
+        with mock.patch.object(server, "_tmdb_json", return_value=credits):
+            films, _, _ = server._film_finder_candidates({"tmdb_key": "k"}, actor="x", person_id="1")
+        titles = {f["title"]: f["roles"] for f in films}
+        self.assertEqual(len(films), 151)
+        self.assertEqual(titles["Directed"], "Director")
+        self.assertEqual(titles["Act 5"], "Actor, Director")
+        self.assertNotIn("Edited", titles)
+
+    def test_the_airing_only_box_starts_unticked(self):
+        html = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertRegex(html, r'<input id="finder-airing" type="checkbox" onchange')
