@@ -2169,7 +2169,7 @@ class GuideYearRecordingTests(unittest.TestCase):
         conn = sqlite3.connect(server._guide_db_path())
         conn.execute("INSERT INTO guide(title, channel_id, channel_name, start_utc, end_utc, desc, category, prog_type, year) "
                      "VALUES (?,?,?,?,?,?,?,?,?)",
-                     (title, channel or self.CHANNEL, "Chan", key, self.end_key, "", "", "MV", year))
+                     (title, channel or self.CHANNEL, "HBO", key, self.end_key, "", "", "MV", year))
         conn.commit()
         conn.close()
 
@@ -2971,7 +2971,7 @@ class RecordUsesTitleLookupTests(unittest.TestCase):
         key = time.strftime("%Y%m%d%H%M%S", time.gmtime(self.start))
         conn = sqlite3.connect(server._guide_db_path())
         conn.execute("INSERT INTO guide(title, channel_id, channel_name, start_utc, end_utc, desc, category, prog_type, year) "
-                     "VALUES ('Lookup Film', ?, 'Chan', ?, ?, '', '', 'MV', '1988')", (self.CHANNEL, key, key))
+                     "VALUES ('Lookup Film', ?, 'HBO', ?, ?, '', '', 'MV', '1988')", (self.CHANNEL, key, key))
         conn.commit()
         conn.close()
         _resp, year, looked = self._record()
@@ -9115,3 +9115,116 @@ class FilmFinderTests(unittest.TestCase):
         path = os.path.join(tempfile.mkdtemp(), "p.js")
         open(path, "w").write(script)
         self.assertEqual(subprocess.run(["node", "--check", path], capture_output=True).returncode, 0)
+
+
+class FilmReviewTests(unittest.TestCase):
+    """A film a minute or two short is held for the owner's OK or bad (dashboard v20261217b)."""
+
+    def _held(self, rec_id, state="pending"):
+        server._init_recordings_table()
+        rec = {"title": "The Flash", "channel_id": "5", "channel": "Cinemax Action",
+               "start_ts": time.time() - 7200, "stop_ts": time.time() - 100, "status": "failed",
+               "progress": 0, "log": [], "pid": None, "file": "/Volumes/Plex/Incomplete Recordings/The Flash - REVIEW.mp4",
+               "backend": "agent", "stream_id": "1", "stream_provider": "primestreams", "stream_extension": "ts",
+               "episode_title": "", "season_num": None, "episode_num": None, "is_series": False, "auto_upgrade": False}
+        server._db_upsert_rec(rec_id, rec)
+        result = {"review": {"state": state, "missing_seconds": 70, "held_path": "/x/y.mp4"}}
+        conn = sqlite3.connect(server._guide_db_path())
+        conn.execute("UPDATE recordings SET result_json=?, failure_reason=? WHERE rec_id=?",
+                     (json.dumps(result), "Needs your review: 146 of 147 min captured", rec_id))
+        conn.commit()
+        conn.close()
+
+    def _state(self, rec_id):
+        conn = sqlite3.connect(server._guide_db_path())
+        row = conn.execute("SELECT status, result_json FROM recordings WHERE rec_id=?", (rec_id,)).fetchone()
+        conn.close()
+        return row[0], json.loads(row[1])["review"]["state"]
+
+    def test_a_held_film_is_not_a_failure_or_a_channel_strike(self):
+        self.assertTrue(server._is_deliberate_drop("Needs your review: 146 of 147 min captured"))
+        self.assertFalse(server._counts_after_reset({}, "c", time.time(), "Needs your review: x"))
+
+    def test_ok_queues_it_for_the_recorder_and_only_once(self):
+        self._held("rv1")
+        client = server.app.test_client()
+        with mock.patch.object(server, "_agent_authorized", return_value=True):
+            self.assertTrue(client.post("/epg-web/api/recording-review", json={"id": "rv1", "verdict": "ok"}).get_json()["ok"])
+            queued = client.get("/epg-web/api/agent/reviews").get_json()["reviews"]
+            self.assertEqual([q["id"] for q in queued if q["id"] == "rv1"], ["rv1"])
+            self.assertEqual(client.post("/epg-web/api/recording-review", json={"id": "rv1", "verdict": "ok"}).status_code, 404)
+
+    def test_filed_turns_it_into_a_normal_done_recording(self):
+        self._held("rv2", "approved")
+        with mock.patch.object(server, "_agent_authorized", return_value=True):
+            server.app.test_client().post("/epg-web/api/agent/reviews/done", json={"id": "rv2", "ok": True, "message": "ok"})
+        self.assertEqual(self._state("rv2"), ("done", "filed"))
+
+    def test_a_refusal_keeps_it_failed_and_lets_you_try_again(self):
+        self._held("rv3", "approved")
+        with mock.patch.object(server, "_agent_authorized", return_value=True):
+            server.app.test_client().post("/epg-web/api/agent/reviews/done",
+                                          json={"id": "rv3", "ok": False, "message": "Plex already has a copy"})
+        self.assertEqual(self._state("rv3"), ("failed", "blocked"))
+        with mock.patch.object(server, "_agent_authorized", return_value=True):
+            self.assertTrue(server.app.test_client().post("/epg-web/api/recording-review",
+                                                          json={"id": "rv3", "verdict": "ok"}).get_json()["ok"])
+
+    def test_bad_looks_for_another_airing_and_deletes_nothing(self):
+        self._held("rv4")
+        with mock.patch.object(server, "_run_in_background", side_effect=lambda fn, *a: fn(*a)), \
+             mock.patch.object(server, "_best_incomplete_rerecord", return_value=(None, {})) as best, \
+             mock.patch.object(server, "_watch_abandoned_transfer"):
+            self.assertTrue(server.app.test_client().post("/epg-web/api/recording-review",
+                                                          json={"id": "rv4", "verdict": "bad"}).get_json()["ok"])
+        best.assert_called_once()
+        self.assertEqual(self._state("rv4"), ("failed", "rejected"))
+
+    def test_a_held_message_does_not_start_an_automatic_re_record(self):
+        # the recorder's message must not contain 'ended early' or 'wrong programme'
+        import recording_agent as ra
+        self.assertNotIn("ended early", ra.REVIEW_REASON_PREFIX.lower())
+
+    def test_health_page_has_the_two_buttons_and_valid_script(self):
+        import re, subprocess
+        html = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertIn("reviewVerdict", html)
+        script = max(re.findall(r"<script[^>]*>(.*?)</script>", html, re.S), key=len)
+        path = os.path.join(tempfile.mkdtemp(), "p.js")
+        with open(path, "w") as f:
+            f.write(script)
+        self.assertEqual(subprocess.run(["node", "--check", path], capture_output=True).returncode, 0)
+
+
+class CommercialFilmRecordTests(unittest.TestCase):
+    """A film on a channel with commercials is shown but never offered for recording (dashboard v20261217b)."""
+
+    def test_the_rule(self):
+        self.assertTrue(server._film_on_commercial_channel("MV", "", "SundanceTV HD"))
+        self.assertTrue(server._film_on_commercial_channel("", "Movie", "SundanceTV HD"))
+        self.assertFalse(server._film_on_commercial_channel("MV", "", "MGM+ Hits HD"))        # commercial-free
+        self.assertFalse(server._film_on_commercial_channel("EP", "Comedy", "SundanceTV HD"))  # an episode is not a film
+        self.assertFalse(server._film_on_commercial_channel("SP", "Sports", "ESPN"))
+
+    def test_booking_a_film_on_a_commercial_channel_is_refused_even_by_hand(self):
+        db = os.path.join(tempfile.mkdtemp(), "g.db")
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE guide (title, channel_id, channel_name, start_utc, end_utc, prog_type, category)")
+        start = 1798000000
+        stamp = time.strftime("%Y%m%d%H%M%S", time.gmtime(start))
+        conn.execute("INSERT INTO guide VALUES ('Joe Kidd','sun','SundanceTV HD',?,?,'MV','Western')", (stamp, stamp))
+        conn.commit()
+        conn.close()
+        with mock.patch.object(server, "_guide_db_path", return_value=db):
+            resp = server.app.test_client().post("/epg-web/api/record", json={
+                "title": "Joe Kidd", "channel_id": "sun", "start_ts": start, "stop_ts": start + 7200})
+        self.assertEqual(resp.status_code, 409)
+        self.assertTrue(resp.get_json()["commercial_channel"])
+
+    def test_finder_marks_airings_with_commercials(self):
+        s_, e_ = FilmFinderTests()._times()
+        t = FilmFinderTests()
+        out = t._annotate([{"title": "Joe Kidd", "year": "1972"}],
+                          [("Joe Kidd", "a", "SundanceTV HD", s_, e_, ""), ("Joe Kidd", "b", "MGM+ Hits HD", s_, e_, "")],
+                          {"a", "b"})
+        self.assertEqual([a["commercial_free"] for a in out[0]["airings"]], [False, True])

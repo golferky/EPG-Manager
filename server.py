@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261217a"
+VERSION = "v20261217b"
 
 app = Flask(__name__)
 
@@ -323,6 +323,20 @@ _COMMERCIAL_FREE_EXTRA_PREFIXES = ('flix', 'themoviechannel', 'tmc', 'tcm', 'tur
 def _is_commercial_free_channel(name):
     """Channels we can reliably treat as commercial-free for movie recording."""
     return _is_premium_channel(name) or _channel_match_base(name).startswith(_COMMERCIAL_FREE_EXTRA_PREFIXES)
+
+
+COMMERCIAL_FILM_NOTE = 'This channel has commercials. Films are recorded only from commercial-free channels.'
+
+
+def _is_film_listing(prog_type, category=''):
+    """A film in the guide's own terms: Schedules Direct's movie type, or a movie/film category (the Movies filter's rule)."""
+    return (str(prog_type or '').upper() == 'MV'
+            or bool(re.search(r'\b(movie|movies|film|cinema)\b', str(category or '').lower())))
+
+
+def _film_on_commercial_channel(prog_type, category, channel_name):
+    """True for a film on a channel with commercials: shown in the guide, never offered for recording."""
+    return _is_film_listing(prog_type, category) and not _is_commercial_free_channel(channel_name)
 
 
 def _is_rerecord_channel(name):
@@ -6524,7 +6538,9 @@ def api_guide():
             # The server below enforces the same rule so a stale browser cannot
             # bypass it.
             prog['can_record'] = (prog['channel_id'] in recordable_ids
-                                  and not _is_foreign_recording_feed(prog.get('channel_name', '')))
+                                  and not _is_foreign_recording_feed(prog.get('channel_name', ''))
+                                  and not _film_on_commercial_channel(prog.get('prog_type'), prog.get('category'),
+                                                                      prog.get('channel_name', '')))
             prog['can_play'] = prog['channel_id'] in recordable_ids
             prog['stream_provider'] = ('eaglecast' if prog['channel_id'] in eaglecast_ids
                                        else 'primestreams') if prog['can_record'] else ''
@@ -6645,7 +6661,7 @@ def api_search():
 
         prog_rows = conn.execute(f'''
             SELECT title, channel_id, channel_name, start_utc, end_utc, category,
-                   episode_title, season_num, episode_num, desc
+                   episode_title, season_num, episode_num, desc, prog_type
             FROM guide
             WHERE (title LIKE ? OR title LIKE ? OR episode_title LIKE ? OR desc LIKE ?)
               AND end_utc > ?{extra_where}
@@ -6689,7 +6705,10 @@ def api_search():
                     'episode_num':  r['episode_num'],
                     'has_stream':   r['channel_id'] in playable_ids,
                     'can_play':     r['channel_id'] in playable_ids,
-                    'can_record':   r['channel_id'] in playable_ids,
+                    'can_record':   (r['channel_id'] in playable_ids
+                                     and not _film_on_commercial_channel(r['prog_type'], r['category'], r['channel_name'])),
+                    'record_note':  (COMMERCIAL_FILM_NOTE
+                                     if _film_on_commercial_channel(r['prog_type'], r['category'], r['channel_name']) else ''),
                 })
             except Exception:
                 continue
@@ -7192,6 +7211,8 @@ def _is_deliberate_drop(reason):
     """True for a failure the dashboard chose ("Not recorded: ..."): an overlap, a film that needed the only connection, the
     guide's year contradicting the booking.  A wrong-programme drop is a real provider problem and stays a failure."""
     text = str(reason or '').lower()
+    if text.startswith('needs your review:'):
+        return True                   # a film a minute or two short that waits for the owner's OK: not a failure of the channel
     return text.startswith('not recorded:') and 'wrong programme' not in text
 
 
@@ -7250,7 +7271,7 @@ def _counts_after_reset(resets, channel_id, start, reason=''):
     text = str(reason or '').lower()
     if 'wrong programme' in text:
         return True
-    if text.startswith('not recorded:'):
+    if text.startswith('not recorded:') or text.startswith('needs your review:'):
         return False                  # a booking the dashboard chose not to record (overlap, a film needed the connection,
                                       # the guide's year contradicted it): the channel never failed, so it does not count
     return start >= (resets or {}).get(channel_id, 0)
@@ -7676,6 +7697,8 @@ def api_recording_health():
         result['transferred_to_plex'] = bool(result.get('plex_path'))
         for key in ('existing_path', 'plex_path'):
             result.pop(key, None)
+        if isinstance(result.get('review'), dict):
+            result['review'] = {k: v for k, v in result['review'].items() if k != 'held_path'}
         retry = queued_retries.get(str(record.get('title') or '').strip().lower())
         reports.append({**record, 'result': result, 'retry': retry})
     return jsonify({'reports': reports})
@@ -10914,7 +10937,7 @@ def _film_finder_candidates(cfg, actor='', person_id='', like='', year=''):
         credits = _tmdb_json(f'person/{int(person_id)}/movie_credits', cfg).get('cast') or []
         credits = [c for c in credits if c.get('release_date')]
         credits.sort(key=lambda c: c.get('popularity') or 0, reverse=True)
-        return [_film_card(c) for c in credits[:80]], [], ''
+        return [_film_card(c) for c in credits[:200]], [], ''
     params = {'query': like}
     if year:
         params['year'] = year
@@ -10980,6 +11003,7 @@ def _film_finder_annotate(films, cfg, days=14):
             except ValueError:
                 continue
             film['airings'].append({'channel': channel_name, 'channel_id': channel_id,
+                                    'commercial_free': _is_commercial_free_channel(channel_name or ''),
                                     'start_ts': start_dt.timestamp(), 'stop_ts': end_dt.timestamp(),
                                     'when': _local_dt(start_dt.timestamp()).strftime('%a %b %d %I:%M %p').replace(' 0', ' ')})
             if len(film['airings']) >= 3:
@@ -11146,11 +11170,14 @@ def api_airings():
                 'start_fmt':    sl.strftime('%a %b %-d, %-I:%M %p'),
                 'stop_fmt':     el.strftime('%-I:%M %p'),
                 'can_play':     can_play,
-                'can_record':   not stream_error and not _is_foreign_recording_feed(r['channel_name']),
+                'can_record':   (not stream_error and not _is_foreign_recording_feed(r['channel_name'])
+                                 and not _film_on_commercial_channel(r['prog_type'], r['category'], r['channel_name'])),
                 # Plain words for why it cannot be recorded (the window hid such showings without a word)
                 'record_note':  (_play_blocked_note(stream_error) if stream_error else
                                  ('automatic recording skips foreign-language channels'
-                                  if _is_foreign_recording_feed(r['channel_name']) else '')),
+                                  if _is_foreign_recording_feed(r['channel_name']) else
+                                  (COMMERCIAL_FILM_NOTE
+                                   if _film_on_commercial_channel(r['prog_type'], r['category'], r['channel_name']) else ''))),
                 'stream_provider': str(stream_debug.get('provider') or ''),
                 'stream_quality': {
                     'width': stream_quality.get('width', 0),
@@ -12701,6 +12728,17 @@ def api_record():
         if avoided:
             return jsonify({'ok': False, 'avoided_channel': True,
                             'error': f"{avoided.get('channel') or 'This channel'} is on your Channels to avoid list, so automatic booking skips it."}), 409
+    # A film on a channel with commercials is never recorded, by hand or automatically (the guide still shows it).
+    try:
+        _cf = sqlite3.connect(_guide_db_path(), timeout=10)
+        _row = _cf.execute('SELECT channel_name, prog_type, category FROM guide WHERE channel_id=? AND lower(title)=lower(?) '
+                           'AND start_utc=?', (channel_id, title,
+                                               datetime.fromtimestamp(start_ts, timezone.utc).strftime('%Y%m%d%H%M%S'))).fetchone()
+        _cf.close()
+    except sqlite3.Error:
+        _row = None
+    if _row and _film_on_commercial_channel(_row[1], _row[2], _row[0]):
+        return jsonify({'ok': False, 'commercial_channel': True, 'error': COMMERCIAL_FILM_NOTE}), 409
     rec_id     = str(uuid.uuid4())[:8]
     cfg2        = load_config()
     guide_db    = cfg2.get('guide_db_path', os.path.join(BASE_DIR, 'guide.db'))
@@ -13709,6 +13747,99 @@ def _clean_stream_info(value):
 def _run_in_background(fn, *args):
     """Run ``fn`` on a background thread (tests replace this with a direct call)."""
     threading.Thread(target=fn, args=args, daemon=True, name='epg-after-failed-report').start()
+
+
+REVIEW_REASON_PREFIX = 'Needs your review:'
+
+
+def _review_state(result):
+    review = result.get('review') if isinstance(result, dict) else None
+    return str((review or {}).get('state') or '')
+
+
+def _set_review_state(rec_id, expected_states, state, **extra):
+    """Change a held film's review state when it is in one of ``expected_states``; returns the row (as a dict) or None."""
+    conn = sqlite3.connect(_guide_db_path(), timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute('PRAGMA busy_timeout=30000')
+    row = conn.execute('SELECT * FROM recordings WHERE rec_id=?', (rec_id,)).fetchone()
+    if not row:
+        conn.close()
+        return None
+    try:
+        result = json.loads(row['result_json'] or '{}')
+    except (TypeError, ValueError):
+        result = {}
+    if _review_state(result) not in expected_states:
+        conn.close()
+        return None
+    result.setdefault('review', {}).update({'state': state, 'at': time.time(), **extra})
+    conn.execute('UPDATE recordings SET result_json=? WHERE rec_id=?', (json.dumps(result), rec_id))
+    conn.commit()
+    conn.close()
+    return dict(row)
+
+
+@app.route('/epg-web/api/recording-review', methods=['POST'])
+def api_recording_review():
+    """The owner's verdict on a film the recorder held for review: ``{"id", "verdict": "ok" | "bad"}``.
+
+    OK queues it for the recorder, which files it in Plex (the file stays on the QNAP in an Approved folder).
+    Bad leaves the file where it is (nothing is deleted) and looks for another airing, like a failed recording."""
+    data = request.json or {}
+    rec_id, verdict = str(data.get('id') or '').strip(), str(data.get('verdict') or '').strip().lower()
+    if verdict not in ('ok', 'bad'):
+        return jsonify({'ok': False, 'error': 'verdict must be ok or bad'}), 400
+    row = _set_review_state(rec_id, ('pending', 'blocked'), 'approved' if verdict == 'ok' else 'rejected')
+    if not row:
+        return jsonify({'ok': False, 'error': 'That recording is not waiting for a review.'}), 404
+    if verdict == 'bad':
+        _run_in_background(_after_failed_report, row, 'rejected on review', 'ended early')
+        return jsonify({'ok': True, 'message': 'Marked bad. Looking for another airing; the held file is kept.'})
+    return jsonify({'ok': True, 'message': 'Marked OK. The Mac mini will add it to Plex within a minute or two.'})
+
+
+@app.route('/epg-web/api/agent/reviews', methods=['GET'])
+def api_agent_reviews():
+    """The films marked OK that the recorder still has to file in Plex."""
+    if not _agent_authorized():
+        return _agent_auth_failure()
+    conn = sqlite3.connect(_guide_db_path(), timeout=30)
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute("SELECT rec_id, title, year, file, result_json FROM recordings WHERE status='failed' "
+                        "AND result_json LIKE '%approved%' ORDER BY start_ts").fetchall()
+    conn.close()
+    out = []
+    for row in rows:
+        try:
+            result = json.loads(row['result_json'] or '{}')
+        except (TypeError, ValueError):
+            continue
+        if _review_state(result) == 'approved':
+            out.append({'id': row['rec_id'], 'title': row['title'] or '', 'year': row['year'] or '', 'file': row['file'] or ''})
+    return jsonify({'ok': True, 'reviews': out})
+
+
+@app.route('/epg-web/api/agent/reviews/done', methods=['POST'])
+def api_agent_reviews_done():
+    """The recorder's answer: ``{"id", "ok", "message", "plex_path"}``.  Filed: the recording becomes a normal done one."""
+    if not _agent_authorized():
+        return _agent_auth_failure()
+    data = request.json or {}
+    rec_id, ok = str(data.get('id') or '').strip(), bool(data.get('ok'))
+    message = str(data.get('message') or '')[:300]
+    if not ok:
+        row = _set_review_state(rec_id, ('approved',), 'blocked', message=message)
+        return jsonify({'ok': bool(row)})
+    row = _set_review_state(rec_id, ('approved',), 'filed', message=message)
+    if not row:
+        return jsonify({'ok': False}), 404
+    conn = sqlite3.connect(_guide_db_path(), timeout=30)
+    conn.execute("UPDATE recordings SET status='done', failure_reason='', quality_decision=? WHERE rec_id=?",
+                 ('added to Plex after your review', rec_id))
+    conn.commit()
+    conn.close()
+    return jsonify({'ok': True})
 
 
 def _after_failed_report(row, failure_reason, reason_text):
@@ -18007,15 +18138,19 @@ async function runFinder(mode, personId, queryText) {
 function renderFinder() {
   const onlyAiring = document.getElementById('finder-airing').checked;
   const films = _finderFilms.filter(f => !onlyAiring || (f.airings || []).length);
+  const airingCount = _finderFilms.filter(f => (f.airings || []).length).length;
+  if (_finderFilms.length) setEl('finder-status', _finderFilms.length + ' films found, ' + airingCount + ' airing in the next 14 days' + (onlyAiring ? ' (untick the box above to see all ' + _finderFilms.length + ')' : '') + '.', '');
   const box = document.getElementById('finder-list');
   if (!_finderFilms.length) { box.innerHTML = ''; return; }
   if (!films.length) { box.innerHTML = '<div style="color:#94a3b8;padding:8px 0;">None of these ' + _finderFilms.length + ' films is airing in the next 14 days. Untick the box to see them all.</div>'; return; }
   box.innerHTML = films.map((f, i) => {
     const idx = _finderFilms.indexOf(f);
-    const air = (f.airings || []).map(a => esc(a.when) + ' ' + esc(a.channel)).join('<br>');
+    const air = (f.airings || []).map(a => esc(a.when) + ' ' + esc(a.channel) + (a.commercial_free ? '' : ' <span style="color:#fbbf24;">(commercials)</span>')).join('<br>');
     const badges = (f.in_plex ? '<span style="color:#86efac;">In Plex</span> ' : '') + (f.on_wanted ? '<span style="color:#fcd34d;">On Wanted</span>' : '');
     const poster = f.poster ? '<img src="' + escQ(f.poster) + '" style="width:46px;border-radius:4px;" loading="lazy">' : '';
-    const rec = (f.airings || []).length ? '<button class="btn btn-primary btn-sm" data-i="' + idx + '" onclick="finderRecord(this)">Record</button> ' : '';
+    const canRec = (f.airings || []).some(a => a.commercial_free);
+    const rec = canRec ? '<button class="btn btn-primary btn-sm" data-i="' + idx + '" onclick="finderRecord(this)">Record</button> '
+      : ((f.airings || []).length ? '<span style="color:#fbbf24;font-size:11px;" title="Films are recorded only from commercial-free channels">Has commercials: not recordable</span> ' : '');
     const want = (!f.on_wanted && !f.in_plex) ? '<button class="btn btn-ghost btn-sm" data-i="' + idx + '" onclick="finderWanted(this)">☆ Add to Wanted</button> ' : '';
     const like = '<button class="btn btn-ghost btn-sm" data-i="' + idx + '" onclick="finderLike(this)">More like this</button> ';
     return '<div style="display:flex;gap:10px;padding:8px 0;border-top:1px solid #1e293b;align-items:flex-start;">' + poster +
@@ -19626,7 +19761,7 @@ async function loadRecordingHealth() {
       const isGood = ['done','skipped_existing_better'].includes((r.status || '').toLowerCase());
       const isActive = ['recording','converting','awaiting_transfer','transferring'].includes((r.status || '').toLowerCase());
       const isCancelled = !isGood && cancelledByUser(r);
-      const color = isGood ? '#4ade80' : (isCancelled ? '#94a3b8' : '#f87171');
+      const color = isGood ? '#4ade80' : (isCancelled ? '#94a3b8' : ((r.result || {}).review ? '#fbbf24' : '#f87171'));
       const label = isGood ? 'Complete' : (r.failure_reason || r.quality_decision || String(r.status || 'Result').replace(/_/g, ' '));
       const timing = actual ? `${healthDuration(actual)} captured${scheduled ? ` / ${healthDuration(scheduled)} scheduled` : ''}` : '';
       const video = healthVideo(recorded) || healthVideo(result.incoming);
@@ -19634,9 +19769,17 @@ async function loadRecordingHealth() {
       const when = r.start_time || (r.start_ts ? new Date(Number(r.start_ts) * 1000).toLocaleString() : '');
       const score = recordingQualityScore(recorded, scheduled, actual, result.transferred_to_plex, result.log_excerpt);
       const minorBlips = isGood && String(r.quality_decision || '').includes('minor video errors');
-      const compactResult = isGood ? (minorBlips ? 'Complete · minor blips' : 'Complete')
+      const review = result.review || null;
+      const reviewState = review ? review.state : '';
+      const reviewing = !isGood && !!reviewState;
+      const reviewWords = {pending: 'NEEDS YOUR REVIEW', approved: 'Marked OK: being added to Plex', rejected: 'Marked bad: another airing is being looked for',
+                           blocked: 'Marked OK, but not added: ' + String((review || {}).message || '')};
+      const compactResult = reviewing ? reviewWords[reviewState] + (reviewState === 'pending' ? ' · ' + (timing || label) : '') : isGood ? (minorBlips ? 'Complete · minor blips' : 'Complete')
         : (isCancelled ? 'Cancelled by you' : (isActive ? (timing || label) : 'CRITICAL · ' + (timing || label)));
-      const action = !isGood && !isActive && !isCancelled ? (retry
+      const reviewId = String(r.rec_id || '').replace(/[^a-zA-Z0-9_-]/g,'');
+      const reviewButtons = (reviewState === 'pending' || reviewState === 'blocked')
+        ? `<button class="btn btn-sm btn-success" style="white-space:nowrap;" onclick="reviewVerdict('${reviewId}','ok',this)">✓ OK, add to Plex</button> <button class="btn btn-sm btn-danger" style="white-space:nowrap;" onclick="reviewVerdict('${reviewId}','bad',this)">✗ Bad, re-record</button>` : '';
+      const action = reviewing ? reviewButtons : !isGood && !isActive && !isCancelled ? (retry
         ? `<span style="color:#86efac;font-size:11px;font-weight:700;white-space:nowrap;">✓ Re-record queued</span>`
         : `<button class="btn btn-sm" style="background:#1d4ed8;color:#dbeafe;white-space:nowrap;" onclick="rerecordFromHealth('${String(r.rec_id || '').replace(/[^a-zA-Z0-9_-]/g,'')}',this)">↻ Find re-record</button>`) : '';
       return `<tr>
@@ -19651,6 +19794,15 @@ async function loadRecordingHealth() {
   } catch (err) {
     list.innerHTML = `<div style="color:#f87171;font-size:13px;">Could not load recording health: ${esc(err.message || String(err))}</div>`;
   }
+}
+async function reviewVerdict(id, verdict, button) {
+  if (verdict === 'bad' && !confirm('Mark this recording bad? The held file is kept, and another airing is looked for.')) return;
+  button.disabled = true;
+  try {
+    const r = await post('/epg-web/api/recording-review', {id: id, verdict: verdict});
+    if (!r.ok) { alert(r.error || 'Could not save your answer.'); button.disabled = false; return; }
+  } catch (e) { alert('Could not save your answer: ' + e); button.disabled = false; return; }
+  loadRecordingHealth();
 }
 function commercialClock(seconds) {
   const n = Math.max(0, Math.round(Number(seconds || 0)));
