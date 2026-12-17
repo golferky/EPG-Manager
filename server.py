@@ -6,6 +6,7 @@ import unicodedata
 import faulthandler, glob, hashlib, hmac, json, os, re, secrets, shutil, signal, sqlite3, subprocess, threading, time, uuid
 from bisect import bisect_left
 from datetime import datetime, timezone, timedelta
+from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 from flask import Flask, jsonify, render_template_string, request
 
@@ -30,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261214b"
+VERSION = "v20261217a"
 
 app = Flask(__name__)
 
@@ -10870,6 +10871,141 @@ def api_prog_info():
 
     return jsonify({'error': 'Not found'}), 404
 
+def _tmdb_json(path, cfg, **params):
+    """One read-only TMDb call (the key stays on the server); returns the parsed JSON or {}."""
+    from urllib import request as urlreq
+    from urllib.parse import urlencode
+    key = cfg.get('tmdb_key', '')
+    if not key:
+        return {}
+    query = urlencode(dict(params, api_key=key))
+    try:
+        with urlreq.urlopen(f'https://api.themoviedb.org/3/{path}?{query}', timeout=8) as response:
+            return json.loads(response.read()) or {}
+    except Exception:
+        return {}
+
+
+def _film_card(hit):
+    poster = hit.get('poster_path')
+    return {
+        'tmdb_id': hit.get('id'),
+        'title': hit.get('title') or '',
+        'year': _clean_year((hit.get('release_date') or '')[:4]),
+        'overview': (hit.get('overview') or '')[:240],
+        'poster': f'https://image.tmdb.org/t/p/w185{poster}' if poster else '',
+        'popularity': hit.get('popularity') or 0,
+    }
+
+
+def _film_finder_candidates(cfg, actor='', person_id='', like='', year=''):
+    """TMDb films for an actor or for 'films like X'.  Returns (films, people, note)."""
+    if actor:
+        if not person_id:
+            people = (_tmdb_json('search/person', cfg, query=actor).get('results') or [])
+            people = [p for p in people if p.get('known_for_department') in ('Acting', None, '')] or people
+            if not people:
+                return [], [], 'TMDb knows nobody by that name.'
+            if len(people) > 1 and fold_title(people[0].get('name', '')) != fold_title(actor):
+                return [], [{'id': p.get('id'), 'name': p.get('name', ''),
+                             'known_for': ', '.join((k.get('title') or k.get('name') or '') for k in (p.get('known_for') or [])[:3])}
+                            for p in people[:5]], 'Which one do you mean?'
+            person_id = people[0].get('id')
+        credits = _tmdb_json(f'person/{int(person_id)}/movie_credits', cfg).get('cast') or []
+        credits = [c for c in credits if c.get('release_date')]
+        credits.sort(key=lambda c: c.get('popularity') or 0, reverse=True)
+        return [_film_card(c) for c in credits[:80]], [], ''
+    params = {'query': like}
+    if year:
+        params['year'] = year
+    found = (_tmdb_json('search/movie', cfg, **params).get('results') or [])
+    if not found:
+        return [], [], 'TMDb has no film by that name.'
+    base = found[0]
+    films, seen = [], {base.get('id')}
+    for kind in ('recommendations', 'similar'):
+        for hit in (_tmdb_json(f'movie/{base["id"]}/{kind}', cfg).get('results') or []):
+            if hit.get('id') in seen or not hit.get('release_date'):
+                continue
+            seen.add(hit.get('id'))
+            films.append(_film_card(hit))
+    return films[:60], [], f'Films like {base.get("title", "")} ({_clean_year((base.get("release_date") or "")[:4])})'
+
+
+def _film_finder_annotate(films, cfg, days=14):
+    """Add in_plex, on_wanted and the next guide airings (recordable channels, no adult) to each film card."""
+    plex = _plex_wanted_title_index()
+    try:
+        wanted = {(_norm_plex_show(r['title']), _clean_year(r['year'])) for r in db_rows("SELECT title, year FROM wanted_titles WHERE type='movie'")}
+    except Exception:
+        wanted = set()
+    guide_path = cfg.get('guide_db_path', os.path.join(BASE_DIR, 'guide.db'))
+    try:
+        recordable = get_recordable_channel_ids(guide_path, cfg.get('db_path', '/Volumes/EPG/Movies.db'))
+    except Exception:
+        recordable = set()
+    now = datetime.now(timezone.utc)
+    start_s, end_s = now.strftime('%Y%m%d%H%M%S'), (now + timedelta(days=days)).strftime('%Y%m%d%H%M%S')
+    conn = None
+    try:
+        conn = sqlite3.connect(guide_path, timeout=3)
+        conn.execute('PRAGMA busy_timeout=3000')
+    except sqlite3.Error:
+        conn = None
+    for film in films:
+        key, year = _norm_plex_show(film['title']), film['year']
+        film['in_plex'] = bool((key, year) in plex.get('movie_versions', set()) or key in plex.get('unyearred_movies', set()))
+        film['on_wanted'] = bool((key, year) in wanted or (key, '') in wanted)
+        film['airings'] = []
+        film['imdb_search'] = 'https://www.imdb.com/find/?q=' + quote_plus(film['title'] + (' ' + year if year else ''))
+        if conn is None:
+            continue
+        try:
+            rows = conn.execute('SELECT channel_id, channel_name, start_utc, end_utc, year FROM guide '
+                                'WHERE lower(title)=lower(?) AND end_utc>? AND start_utc<? ORDER BY start_utc',
+                                (film['title'], start_s, end_s)).fetchall()
+        except sqlite3.Error:
+            rows = []
+        for channel_id, channel_name, start_utc, end_utc, g_year in rows:
+            if recordable and channel_id not in recordable:
+                continue
+            if _is_adult_channel(channel_name or ''):
+                continue
+            g_year = _clean_year(g_year)
+            if g_year and year and abs(int(g_year) - int(year)) > 1:
+                continue
+            try:
+                start_dt = datetime.strptime(start_utc, '%Y%m%d%H%M%S').replace(tzinfo=timezone.utc)
+                end_dt = datetime.strptime(end_utc, '%Y%m%d%H%M%S').replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            film['airings'].append({'channel': channel_name, 'channel_id': channel_id,
+                                    'start_ts': start_dt.timestamp(), 'stop_ts': end_dt.timestamp(),
+                                    'when': _local_dt(start_dt.timestamp()).strftime('%a %b %d %I:%M %p').replace(' 0', ' ')})
+            if len(film['airings']) >= 3:
+                break
+    if conn is not None:
+        conn.close()
+    return films
+
+
+@app.route('/epg-web/api/film-finder')
+def api_film_finder():
+    """Read-only: films by an actor, or films like another film, from TMDb, matched to the guide, Plex and Wanted."""
+    cfg = load_config()
+    if not cfg.get('tmdb_key'):
+        return jsonify({'ok': False, 'error': 'Add a TMDb key in the dashboard settings first.'}), 400
+    actor = request.args.get('actor', '').strip()[:100]
+    like = request.args.get('like', '').strip()[:150]
+    if not actor and not like:
+        return jsonify({'ok': False, 'error': 'Type an actor or a film.'}), 400
+    like_title, like_year = _plex_title_and_year(like) if like else ('', '')
+    films, people, note = _film_finder_candidates(cfg, actor=actor, person_id=request.args.get('person_id', '').strip(),
+                                                  like=like_title, year=like_year)
+    films = _film_finder_annotate(films, cfg) if films else []
+    return jsonify({'ok': True, 'films': films, 'people': people, 'note': note})
+
+
 @app.route('/epg-web/api/airings')
 def api_airings():
     """Return all future airings of a title from guide.db."""
@@ -14211,6 +14347,7 @@ tr:hover td{background:#141414;}
       <!-- Footer -->
       <div style="padding:12px 20px;border-top:1px solid #1e293b;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
         <button class="btn btn-ghost" onclick="closeProg()">Close</button>
+        <button id="pm-like-btn" class="btn btn-ghost" onclick="moreLikeCurrent()" title="Find films like this one, and see which are on soon">🎬 More like this</button>
         <div id="pm-status" class="status-msg" style="margin:0;flex:1;text-align:right;"></div>
       </div>
     </div>
@@ -14226,6 +14363,18 @@ tr:hover td{background:#141414;}
     <label style="font-size:12px;color:#cbd5e1;white-space:nowrap;cursor:pointer;" title="Films not in Plex that have no airing in the guide (or only on channels with ads)"><input id="wanted-noair" type="checkbox" onchange="wantedNoAiringChanged()"> Films with no airings</label>
     <button class="btn btn-ghost btn-sm" onclick="downloadWantedNoAiring()" title="Download those films as a spreadsheet (CSV), for deciding what to buy on disc">⬇ Download list</button>
     <span style="color:#94a3b8;font-size:12px;">EPG Manager watches the guide for what you add. The Age column shows how long each title has been waiting.</span>
+  </div>
+  <div class="card" id="finder-card" style="margin-bottom:12px;">
+    <h2 style="margin:0 0 8px;">🎬 Find films</h2>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+      <input id="finder-q" type="text" placeholder="An actor (Tom Hanks) or a film (Heat 1995)" style="flex:1;min-width:220px;padding:8px;background:#0d1117;border:1px solid #334155;border-radius:6px;color:#e5e7eb;" onkeydown="if(event.key==='Enter')runFinder('actor')">
+      <button class="btn btn-primary btn-sm" onclick="runFinder('actor')">By actor</button>
+      <button class="btn btn-primary btn-sm" onclick="runFinder('like')">Films like…</button>
+      <label style="font-size:12px;color:#cbd5e1;cursor:pointer;"><input id="finder-airing" type="checkbox" checked onchange="renderFinder()"> Only films airing in the next 14 days</label>
+    </div>
+    <div id="finder-status" class="status-msg"></div>
+    <div id="finder-people" style="margin:6px 0;"></div>
+    <div id="finder-list" style="font-size:13px;"></div>
   </div>
   <div class="card" style="margin-bottom:12px;">
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
@@ -17828,6 +17977,80 @@ async function toggleGuideListings() {
       + '<div style="color:#94a3b8;margin-top:2px;">' + (i.desc ? esc(i.desc) : 'no description') + '</div></div>').join('');
     body.innerHTML = html || '<span style="color:#64748b;">The guide holds nothing for this showing.</span>';
   } catch (e) { body.textContent = 'Could not load the listings.'; }
+}
+let _finderFilms = [];
+function escQ(v) { return esc(v).replace(/"/g, '&quot;'); }
+async function runFinder(mode, personId, queryText) {
+  const q = (queryText || document.getElementById('finder-q').value || '').trim();
+  if (!q) { setEl('finder-status', 'Type an actor or a film first.', 'err'); return; }
+  document.getElementById('finder-q').value = q;
+  document.getElementById('finder-people').innerHTML = '';
+  document.getElementById('finder-list').innerHTML = '';
+  setEl('finder-status', 'Looking up TMDb…', '');
+  let url = '/epg-web/api/film-finder?' + (mode === 'like' ? 'like=' : 'actor=') + encodeURIComponent(q);
+  if (personId) url += '&person_id=' + encodeURIComponent(personId);
+  try {
+    const r = await fetch(url, {headers: adultHeaders()});
+    const d = await r.json();
+    if (!d.ok) { setEl('finder-status', d.error || 'Lookup failed.', 'err'); return; }
+    _finderFilms = d.films || [];
+    if ((d.people || []).length) {
+      setEl('finder-status', d.note || '', '');
+      document.getElementById('finder-people').innerHTML = d.people.map(p =>
+        '<button class="btn btn-ghost btn-sm" style="margin:2px;" data-pid="' + escQ(p.id) + '" data-name="' + escQ(p.name) + '" onclick="runFinder(' + "'actor'" + ', this.dataset.pid, this.dataset.name)">' + esc(p.name) + (p.known_for ? ' (' + esc(p.known_for) + ')' : '') + '</button>').join('');
+      return;
+    }
+    setEl('finder-status', d.note || '', '');
+    renderFinder();
+  } catch (e) { setEl('finder-status', 'Lookup failed: ' + e, 'err'); }
+}
+function renderFinder() {
+  const onlyAiring = document.getElementById('finder-airing').checked;
+  const films = _finderFilms.filter(f => !onlyAiring || (f.airings || []).length);
+  const box = document.getElementById('finder-list');
+  if (!_finderFilms.length) { box.innerHTML = ''; return; }
+  if (!films.length) { box.innerHTML = '<div style="color:#94a3b8;padding:8px 0;">None of these ' + _finderFilms.length + ' films is airing in the next 14 days. Untick the box to see them all.</div>'; return; }
+  box.innerHTML = films.map((f, i) => {
+    const idx = _finderFilms.indexOf(f);
+    const air = (f.airings || []).map(a => esc(a.when) + ' ' + esc(a.channel)).join('<br>');
+    const badges = (f.in_plex ? '<span style="color:#86efac;">In Plex</span> ' : '') + (f.on_wanted ? '<span style="color:#fcd34d;">On Wanted</span>' : '');
+    const poster = f.poster ? '<img src="' + escQ(f.poster) + '" style="width:46px;border-radius:4px;" loading="lazy">' : '';
+    const rec = (f.airings || []).length ? '<button class="btn btn-primary btn-sm" data-i="' + idx + '" onclick="finderRecord(this)">Record</button> ' : '';
+    const want = (!f.on_wanted && !f.in_plex) ? '<button class="btn btn-ghost btn-sm" data-i="' + idx + '" onclick="finderWanted(this)">☆ Add to Wanted</button> ' : '';
+    const like = '<button class="btn btn-ghost btn-sm" data-i="' + idx + '" onclick="finderLike(this)">More like this</button> ';
+    return '<div style="display:flex;gap:10px;padding:8px 0;border-top:1px solid #1e293b;align-items:flex-start;">' + poster +
+      '<div style="flex:1;min-width:0;"><b>' + esc(f.title) + '</b> ' + esc(f.year) + ' ' + badges +
+      '<div style="color:#94a3b8;font-size:12px;">' + esc(f.overview) + '</div>' +
+      '<div style="font-size:12px;color:#cbd5e1;margin-top:3px;">' + (air || '<span style="color:#64748b;">Not in the next 14 days of the guide</span>') + '</div></div>' +
+      '<div style="white-space:nowrap;">' + rec + want + like + '<a href="' + escQ(f.imdb_search) + '" target="_blank" rel="noopener" style="font-size:12px;">IMDb</a></div></div>';
+  }).join('');
+}
+function finderRecord(btn) {
+  const f = _finderFilms[parseInt(btn.dataset.i, 10)];
+  if (f) searchOpenProg(f.title + (f.year ? ' (' + f.year + ')' : ''));
+}
+async function finderWanted(btn) {
+  const f = _finderFilms[parseInt(btn.dataset.i, 10)];
+  if (!f) return;
+  btn.disabled = true;
+  try {
+    const r = await post('/epg-web/api/wanted', {action: 'add', title: f.title, year: f.year, type: 'movie'});
+    if (r && r.ok === false) { setEl('finder-status', r.error || 'Could not add it.', 'err'); btn.disabled = false; return; }
+    f.on_wanted = true; renderFinder();
+    setEl('finder-status', f.title + ' added to Wanted.', 'ok');
+  } catch (e) { setEl('finder-status', 'Could not add it: ' + e, 'err'); btn.disabled = false; }
+}
+function finderLike(btn) {
+  const f = _finderFilms[parseInt(btn.dataset.i, 10)];
+  if (f) runFinder('like', '', f.title + (f.year ? ' (' + f.year + ')' : ''));
+}
+function moreLikeCurrent() {
+  if (!_currentProg || !_currentProg.title) return;
+  closeProg();
+  switchTab('recommendations');
+  runFinder('like', '', _currentProg.title.replace(/[(][0-9]{4}[)]/, '').trim());
+  const card = document.getElementById('finder-card');
+  if (card) card.scrollIntoView({block: 'start'});
 }
 function closeProg() {
   document.getElementById('prog-modal-overlay').style.display = 'none';
