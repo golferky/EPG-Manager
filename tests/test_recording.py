@@ -9019,3 +9019,99 @@ class SeriesCompletenessCardTests(unittest.TestCase):
         """) % code
         out = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
         self.assertEqual(out.stdout.strip(), "ok", out.stderr)
+
+
+class FilmFinderTests(unittest.TestCase):
+    """Actor search and More like this (dashboard v20261217a): TMDb lists matched to the guide, Plex and Wanted."""
+
+    def _guide(self, rows):
+        import sqlite3 as sq
+        db = os.path.join(tempfile.mkdtemp(), "g.db")
+        conn = sq.connect(db)
+        conn.execute("CREATE TABLE guide (title, channel_id, channel_name, start_utc, end_utc, year)")
+        for row in rows:
+            conn.execute("INSERT INTO guide VALUES (?,?,?,?,?,?)", row)
+        conn.commit()
+        conn.close()
+        return db
+
+    def _times(self, hours=5):
+        from datetime import datetime, timedelta, timezone
+        start = datetime.now(timezone.utc) + timedelta(hours=hours)
+        return start.strftime("%Y%m%d%H%M%S"), (start + timedelta(hours=2)).strftime("%Y%m%d%H%M%S")
+
+    def _annotate(self, films, guide_rows, recordable, plex=None, wanted=()):
+        db = self._guide(guide_rows)
+        cfg = {"guide_db_path": db, "tmdb_key": "k"}
+        plex = plex or {"movie_versions": set(), "unyearred_movies": set()}
+        rows = [{"title": t, "year": y} for t, y in wanted]
+        with mock.patch.object(server, "_plex_wanted_title_index", return_value=plex), \
+             mock.patch.object(server, "get_recordable_channel_ids", return_value=recordable), \
+             mock.patch.object(server, "db_rows", return_value=rows):
+            return server._film_finder_annotate(films, cfg)
+
+    def test_airing_on_a_recordable_channel_is_listed_and_others_are_not(self):
+        s, e = self._times()
+        films = [{"title": "Heat", "year": "1995"}]
+        out = self._annotate(films, [("Heat", "ok", "Good TV", s, e, ""), ("Heat", "no", "Other", s, e, ""),
+                                      ("Heat", "ad", "Playboy TV", s, e, "")], {"ok", "ad"})
+        self.assertEqual([a["channel"] for a in out[0]["airings"]], ["Good TV"])
+
+    def test_a_guide_year_far_from_the_film_is_a_different_film(self):
+        s, e = self._times()
+        out = self._annotate([{"title": "Death Wish", "year": "1974"}],
+                             [("Death Wish", "ok", "MGM", s, e, "2018")], {"ok"})
+        self.assertEqual(out[0]["airings"], [])
+
+    def test_plex_and_wanted_flags(self):
+        plex = {"movie_versions": {("heat", "1995")}, "unyearred_movies": set()}
+        out = self._annotate([{"title": "Heat", "year": "1995"}, {"title": "Ronin", "year": "1998"}], [], set(),
+                             plex=plex, wanted=[("Ronin", "1998")])
+        self.assertTrue(out[0]["in_plex"] and not out[0]["on_wanted"])
+        self.assertTrue(out[1]["on_wanted"] and not out[1]["in_plex"])
+
+    def test_endpoint_needs_a_key_and_a_query(self):
+        client = server.app.test_client()
+        with mock.patch.object(server, "load_config", return_value={}):
+            self.assertEqual(client.get("/epg-web/api/film-finder?actor=x").status_code, 400)
+        with mock.patch.object(server, "load_config", return_value={"tmdb_key": "k"}):
+            self.assertEqual(client.get("/epg-web/api/film-finder").status_code, 400)
+
+    def test_actor_search_returns_people_when_unsure_and_films_when_chosen(self):
+        people = {"results": [{"id": 1, "name": "Tom Hanks", "known_for_department": "Acting"},
+                              {"id": 2, "name": "Tom Hanksen", "known_for_department": "Acting"}]}
+        credits = {"cast": [{"id": 9, "title": "Big", "release_date": "1988-06-03", "popularity": 5},
+                            {"id": 8, "title": "Cameo", "release_date": "", "popularity": 9}]}
+
+        def fake(path, cfg, **kw):
+            return credits if path.endswith("movie_credits") else people
+        with mock.patch.object(server, "_tmdb_json", side_effect=fake):
+            films, found, _ = server._film_finder_candidates({"tmdb_key": "k"}, actor="Tom Han")
+            self.assertEqual(films, [])
+            self.assertEqual(len(found), 2)
+            films, found, _ = server._film_finder_candidates({"tmdb_key": "k"}, actor="Tom Han", person_id="1")
+        self.assertEqual([f["title"] for f in films], ["Big"])
+
+    def test_like_search_merges_recommendations_and_similar_without_repeats(self):
+        def fake(path, cfg, **kw):
+            if path == "search/movie":
+                return {"results": [{"id": 1, "title": "Heat", "release_date": "1995-12-15"}]}
+            hit = {"id": 2, "title": "Ronin", "release_date": "1998-09-25"}
+            if path.endswith("recommendations"):
+                return {"results": [hit, {"id": 1, "title": "Heat", "release_date": "1995-12-15"}]}
+            return {"results": [hit, {"id": 3, "title": "Collateral", "release_date": "2004-08-06"}]}
+        with mock.patch.object(server, "_tmdb_json", side_effect=fake):
+            films, _, note = server._film_finder_candidates({"tmdb_key": "k"}, like="Heat", year="1995")
+        self.assertEqual([f["title"] for f in films], ["Ronin", "Collateral"])
+        self.assertIn("Heat", note)
+
+    def test_page_has_the_card_the_button_and_valid_script(self):
+        import re, subprocess
+        html = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertIn('id="finder-card"', html)
+        self.assertIn('id="pm-like-btn"', html)
+        script = max(re.findall(r"<script[^>]*>(.*?)</script>", html, re.S), key=len)
+        self.assertNotIn(chr(92) + "n", script.split("function runFinder")[1].split("function closeProg")[0])
+        path = os.path.join(tempfile.mkdtemp(), "p.js")
+        open(path, "w").write(script)
+        self.assertEqual(subprocess.run(["node", "--check", path], capture_output=True).returncode, 0)
