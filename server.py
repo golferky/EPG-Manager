@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261217b"
+VERSION = "v20261217c"
 
 app = Flask(__name__)
 
@@ -10934,10 +10934,21 @@ def _film_finder_candidates(cfg, actor='', person_id='', like='', year=''):
                              'known_for': ', '.join((k.get('title') or k.get('name') or '') for k in (p.get('known_for') or [])[:3])}
                             for p in people[:5]], 'Which one do you mean?'
             person_id = people[0].get('id')
-        credits = _tmdb_json(f'person/{int(person_id)}/movie_credits', cfg).get('cast') or []
-        credits = [c for c in credits if c.get('release_date')]
+        everything = _tmdb_json(f'person/{int(person_id)}/movie_credits', cfg)
+        merged = {}
+        for credit in (everything.get('cast') or []):
+            merged.setdefault(credit.get('id'), dict(credit, roles=[]))['roles'].append('Actor')
+        for credit in (everything.get('crew') or []):
+            if credit.get('job') == 'Director':
+                merged.setdefault(credit.get('id'), dict(credit, roles=[]))['roles'].append('Director')
+        credits = [c for c in merged.values() if c.get('release_date')]
         credits.sort(key=lambda c: c.get('popularity') or 0, reverse=True)
-        return [_film_card(c) for c in credits[:200]], [], ''
+        films = []
+        for credit in credits[:400]:
+            card = _film_card(credit)
+            card['roles'] = ', '.join(sorted(set(credit['roles'])))
+            films.append(card)
+        return films, [], ''
     params = {'query': like}
     if year:
         params['year'] = year
@@ -14501,7 +14512,7 @@ tr:hover td{background:#141414;}
       <input id="finder-q" type="text" placeholder="An actor (Tom Hanks) or a film (Heat 1995)" style="flex:1;min-width:220px;padding:8px;background:#0d1117;border:1px solid #334155;border-radius:6px;color:#e5e7eb;" onkeydown="if(event.key==='Enter')runFinder('actor')">
       <button class="btn btn-primary btn-sm" onclick="runFinder('actor')">By actor</button>
       <button class="btn btn-primary btn-sm" onclick="runFinder('like')">Films like…</button>
-      <label style="font-size:12px;color:#cbd5e1;cursor:pointer;"><input id="finder-airing" type="checkbox" checked onchange="renderFinder()"> Only films airing in the next 14 days</label>
+      <label style="font-size:12px;color:#cbd5e1;cursor:pointer;"><input id="finder-airing" type="checkbox" onchange="renderFinder()"> Only films airing in the next 14 days</label>
     </div>
     <div id="finder-status" class="status-msg"></div>
     <div id="finder-people" style="margin:6px 0;"></div>
@@ -18137,7 +18148,8 @@ async function runFinder(mode, personId, queryText) {
 }
 function renderFinder() {
   const onlyAiring = document.getElementById('finder-airing').checked;
-  const films = _finderFilms.filter(f => !onlyAiring || (f.airings || []).length);
+  const films = _finderFilms.filter(f => !onlyAiring || (f.airings || []).length)
+    .sort((a, b) => ((b.airings || []).length ? 1 : 0) - ((a.airings || []).length ? 1 : 0));
   const airingCount = _finderFilms.filter(f => (f.airings || []).length).length;
   if (_finderFilms.length) setEl('finder-status', _finderFilms.length + ' films found, ' + airingCount + ' airing in the next 14 days' + (onlyAiring ? ' (untick the box above to see all ' + _finderFilms.length + ')' : '') + '.', '');
   const box = document.getElementById('finder-list');
@@ -18154,7 +18166,7 @@ function renderFinder() {
     const want = (!f.on_wanted && !f.in_plex) ? '<button class="btn btn-ghost btn-sm" data-i="' + idx + '" onclick="finderWanted(this)">☆ Add to Wanted</button> ' : '';
     const like = '<button class="btn btn-ghost btn-sm" data-i="' + idx + '" onclick="finderLike(this)">More like this</button> ';
     return '<div style="display:flex;gap:10px;padding:8px 0;border-top:1px solid #1e293b;align-items:flex-start;">' + poster +
-      '<div style="flex:1;min-width:0;"><b>' + esc(f.title) + '</b> ' + esc(f.year) + ' ' + badges +
+      '<div style="flex:1;min-width:0;"><b>' + esc(f.title) + '</b> ' + esc(f.year) + ' ' + (f.roles && f.roles !== 'Actor' ? '<span style="color:#93c5fd;font-size:11px;">' + esc(f.roles) + '</span> ' : '') + badges +
       '<div style="color:#94a3b8;font-size:12px;">' + esc(f.overview) + '</div>' +
       '<div style="font-size:12px;color:#cbd5e1;margin-top:3px;">' + (air || '<span style="color:#64748b;">Not in the next 14 days of the guide</span>') + '</div></div>' +
       '<div style="white-space:nowrap;">' + rec + want + like + '<a href="' + escQ(f.imdb_search) + '" target="_blank" rel="noopener" style="font-size:12px;">IMDb</a></div></div>';
