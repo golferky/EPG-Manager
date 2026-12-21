@@ -1,0 +1,56 @@
+name: Deploy dashboard to QNAP
+
+# Same idea as the HughsGolf site: when main changes, copy the dashboard files to the QNAP and restart it.
+# Needs three repository secrets (Settings, Secrets and variables, Actions): QNAP_HOST, QNAP_USER, QNAP_SSH_KEY.
+# Only dashboard files trigger it. A change to recording_agent.py alone still needs mac/safe_restart.sh on the Mac mini.
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - server.py
+      - sd_guide.py
+      - episode_match.py
+      - .github/workflows/deploy.yml
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-qnap
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Deploy to QNAP
+        env:
+          QNAP_SSH_KEY: ${{ secrets.QNAP_SSH_KEY }}
+          QNAP_HOST: ${{ secrets.QNAP_HOST }}
+          QNAP_USER: ${{ secrets.QNAP_USER }}
+        run: |
+          set -e
+          QDIR=/share/CACHEDEV1_DATA/EPG-Manager
+          mkdir -p ~/.ssh
+          echo "$QNAP_SSH_KEY" > ~/.ssh/qnap_key
+          chmod 600 ~/.ssh/qnap_key
+          ssh-keyscan -H "$QNAP_HOST" >> ~/.ssh/known_hosts
+          SSH="ssh -i $HOME/.ssh/qnap_key -o ServerAliveInterval=15"
+          scp -i ~/.ssh/qnap_key server.py sd_guide.py episode_match.py "$QNAP_USER@$QNAP_HOST:$QDIR/"
+          if $SSH "$QNAP_USER@$QNAP_HOST" "[ -f $QDIR/recording_agent.py ]"; then
+            scp -i ~/.ssh/qnap_key recording_agent.py "$QNAP_USER@$QNAP_HOST:$QDIR/recording_agent.py"
+          fi
+          $SSH "$QNAP_USER@$QNAP_HOST" "cd $QDIR && ./start_epg_server.sh" < /dev/null
+          WANT=$(grep -m1 '^VERSION' server.py | sed 's/.*"\(.*\)".*/\1/')
+          echo "Wanted version: $WANT"
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            RUNNING=$($SSH "$QNAP_USER@$QNAP_HOST" "curl -s -m 5 http://127.0.0.1:5001/epg-web | grep -oE 'v20[0-9]{6}[a-z]' | head -1" < /dev/null || true)
+            [ "$RUNNING" = "$WANT" ] && break
+            sleep 3
+          done
+          if [ "$RUNNING" != "$WANT" ]; then
+            echo "The dashboard reports '${RUNNING:-nothing}', not $WANT" >&2
+            exit 1
+          fi
+          echo "The dashboard is running $RUNNING"
