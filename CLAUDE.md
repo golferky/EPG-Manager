@@ -249,3 +249,5 @@ Read this first. It records how the owner's machines are set up and how changes 
 
 ## Stop-hook note
 The "N unpushed commits" stop-hook warning is stale after a squash merge. Check `git ls-remote origin <branch>` against `git rev-parse HEAD`; if they match, nothing needs pushing.
+
+- Automatic dashboard deploy (dashboard v20261221a onward): `.github/workflows/deploy.yml` copies server.py, sd_guide.py and episode_match.py to the QNAP, runs `start_epg_server.sh` and checks the RUNNING dashboard's version, on every merge to main that changes one of those files (the same way the HughsGolf site deploys). It needs repository secrets `QNAP_HOST`, `QNAP_USER`, `QNAP_SSH_KEY` (the owner adds them; never in chat). It does NOT touch the recorder: a `recording_agent.py` change still needs `mac/safe_restart.sh` on the Mac mini. `mac/deploy_dashboard.sh` still works by hand.
