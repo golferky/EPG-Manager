@@ -249,3 +249,5 @@ Read this first. It records how the owner's machines are set up and how changes 
 
 ## Stop-hook note
 The "N unpushed commits" stop-hook warning is stale after a squash merge. Check `git ls-remote origin <branch>` against `git rev-parse HEAD`; if they match, nothing needs pushing.
+
+- Films like X shows X itself (dashboard v20261221a): the "Films like..." search left out the film you typed (Crash, Home Alone were missing; only its recommendations showed). `_film_finder_candidates` now puts the matched film first (`base: true`, so you can Record or add it) and the status line starts "Films like Crash (2004): N films found". TMDb's first match is used, so type `Crash (2004)` for the right year.

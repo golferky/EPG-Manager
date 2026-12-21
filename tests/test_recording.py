@@ -9102,7 +9102,8 @@ class FilmFinderTests(unittest.TestCase):
             return {"results": [hit, {"id": 3, "title": "Collateral", "release_date": "2004-08-06"}]}
         with mock.patch.object(server, "_tmdb_json", side_effect=fake):
             films, _, note = server._film_finder_candidates({"tmdb_key": "k"}, like="Heat", year="1995")
-        self.assertEqual([f["title"] for f in films], ["Ronin", "Collateral"])
+        self.assertEqual([f["title"] for f in films], ["Heat", "Ronin", "Collateral"])
+        self.assertTrue(films[0]["base"])
         self.assertIn("Heat", note)
 
     def test_page_has_the_card_the_button_and_valid_script(self):
