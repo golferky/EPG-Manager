@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261217c"
+VERSION = "v20261221a"
 
 app = Flask(__name__)
 
@@ -10956,14 +10956,16 @@ def _film_finder_candidates(cfg, actor='', person_id='', like='', year=''):
     if not found:
         return [], [], 'TMDb has no film by that name.'
     base = found[0]
-    films, seen = [], {base.get('id')}
+    base_card = _film_card(base)
+    base_card['base'] = True
+    films, seen = [base_card], {base.get('id')}
     for kind in ('recommendations', 'similar'):
         for hit in (_tmdb_json(f'movie/{base["id"]}/{kind}', cfg).get('results') or []):
             if hit.get('id') in seen or not hit.get('release_date'):
                 continue
             seen.add(hit.get('id'))
             films.append(_film_card(hit))
-    return films[:60], [], f'Films like {base.get("title", "")} ({_clean_year((base.get("release_date") or "")[:4])})'
+    return films[:61], [], f'Films like {base.get("title", "")} ({_clean_year((base.get("release_date") or "")[:4])})'
 
 
 def _film_finder_annotate(films, cfg, days=14):
@@ -18121,6 +18123,7 @@ async function toggleGuideListings() {
   } catch (e) { body.textContent = 'Could not load the listings.'; }
 }
 let _finderFilms = [];
+let _finderNote = '';
 function escQ(v) { return esc(v).replace(/"/g, '&quot;'); }
 async function runFinder(mode, personId, queryText) {
   const q = (queryText || document.getElementById('finder-q').value || '').trim();
@@ -18142,6 +18145,7 @@ async function runFinder(mode, personId, queryText) {
         '<button class="btn btn-ghost btn-sm" style="margin:2px;" data-pid="' + escQ(p.id) + '" data-name="' + escQ(p.name) + '" onclick="runFinder(' + "'actor'" + ', this.dataset.pid, this.dataset.name)">' + esc(p.name) + (p.known_for ? ' (' + esc(p.known_for) + ')' : '') + '</button>').join('');
       return;
     }
+    _finderNote = mode === 'like' ? (d.note || '') : '';
     setEl('finder-status', d.note || '', '');
     renderFinder();
   } catch (e) { setEl('finder-status', 'Lookup failed: ' + e, 'err'); }
@@ -18149,9 +18153,9 @@ async function runFinder(mode, personId, queryText) {
 function renderFinder() {
   const onlyAiring = document.getElementById('finder-airing').checked;
   const films = _finderFilms.filter(f => !onlyAiring || (f.airings || []).length)
-    .sort((a, b) => ((b.airings || []).length ? 1 : 0) - ((a.airings || []).length ? 1 : 0));
+    .sort((a, b) => ((b.base ? 2 : 0) + ((b.airings || []).length ? 1 : 0)) - ((a.base ? 2 : 0) + ((a.airings || []).length ? 1 : 0)));
   const airingCount = _finderFilms.filter(f => (f.airings || []).length).length;
-  if (_finderFilms.length) setEl('finder-status', _finderFilms.length + ' films found, ' + airingCount + ' airing in the next 14 days' + (onlyAiring ? ' (untick the box above to see all ' + _finderFilms.length + ')' : '') + '.', '');
+  if (_finderFilms.length) setEl('finder-status', (_finderNote ? _finderNote + ': ' : '') + _finderFilms.length + ' films found, ' + airingCount + ' airing in the next 14 days' + (onlyAiring ? ' (untick the box above to see all ' + _finderFilms.length + ')' : '') + '.', '');
   const box = document.getElementById('finder-list');
   if (!_finderFilms.length) { box.innerHTML = ''; return; }
   if (!films.length) { box.innerHTML = '<div style="color:#94a3b8;padding:8px 0;">None of these ' + _finderFilms.length + ' films is airing in the next 14 days. Untick the box to see them all.</div>'; return; }
