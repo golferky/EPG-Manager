@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261223c"
+VERSION = "v20261223d"
 
 app = Flask(__name__)
 
@@ -4017,6 +4017,65 @@ def _provider_connections_now():
     for name, entry in out.items():
         entry['holders'] = holders.get(name, [])
     return out
+
+
+VOD_SUMMARY_CACHE_SECONDS = 600
+_vod_summary_cache = {'at': 0.0, 'data': None}
+_vod_summary_lock = threading.Lock()
+
+
+def _xtream_list(base, user, password, action, timeout=40):
+    """One list from an Xtream panel's player_api.php (``get_vod_categories`` and so on); None when it does not answer."""
+    from urllib import request as urlreq
+    from urllib.parse import urlencode
+    try:
+        url = f"{str(base).rstrip('/')}/player_api.php?{urlencode({'username': user, 'password': password, 'action': action})}"
+        with urlreq.urlopen(urlreq.Request(url, headers={'User-Agent': 'EPG-Manager'}), timeout=timeout) as reply:
+            data = json.loads(reply.read().decode('utf-8'))
+        return data if isinstance(data, list) else None
+    except Exception:
+        return None
+
+
+def _vod_summary_for(base, user, password):
+    """What one provider's account lists as video on demand: counts and a few category names.  Read-only; it opens no
+    stream, and the reply never carries an address or login."""
+    categories = _xtream_list(base, user, password, 'get_vod_categories')
+    movies = _xtream_list(base, user, password, 'get_vod_streams')
+    series = _xtream_list(base, user, password, 'get_series')
+    if categories is None and movies is None and series is None:
+        return {'ok': False, 'why': 'the panel did not answer'}
+    names = [str(c.get('category_name') or '') for c in (categories or []) if isinstance(c, dict)]
+    return {'ok': True, 'movies': len(movies or []), 'series': len(series or []), 'categories': len(names),
+            'category_sample': [n for n in names if n][:12],
+            'movie_sample': [str(m.get('name') or '')[:60] for m in (movies or [])[:8] if isinstance(m, dict)]}
+
+
+def _vod_summary_now():
+    cfg = load_config()
+    out = {}
+    if cfg.get('epg_url') and cfg.get('epg_user'):
+        out['primestreams'] = _vod_summary_for(cfg.get('epg_url', ''), cfg.get('epg_user', ''), cfg.get('epg_pass', ''))
+    else:
+        out['primestreams'] = {'ok': False, 'why': 'not set up'}
+    eagle = _load_eaglecast_test_config()
+    if all(eagle.get(k) for k in ('server_url', 'username', 'password')):
+        out['eaglecast'] = _vod_summary_for(eagle['server_url'], eagle['username'], eagle['password'])
+    else:
+        out['eaglecast'] = {'ok': False, 'why': 'not set up'}
+    return out
+
+
+@app.route('/epg-web/api/vod/summary')
+def api_vod_summary():
+    """Does each provider's account list video on demand, and how much?  Read-only (cached 10 minutes; ``?fresh=1``
+    asks again).  The first step toward a VOD tab: it shows whether the plans carry VOD at all."""
+    fresh = request.args.get('fresh') == '1'
+    with _vod_summary_lock:
+        if fresh or _vod_summary_cache['data'] is None or time.time() - _vod_summary_cache['at'] > VOD_SUMMARY_CACHE_SECONDS:
+            _vod_summary_cache['data'] = _vod_summary_now()
+            _vod_summary_cache['at'] = time.time()
+        return jsonify({'ok': True, 'providers': _vod_summary_cache['data'], 'checked_at': _vod_summary_cache['at']})
 
 
 @app.route('/epg-web/api/provider-connections')

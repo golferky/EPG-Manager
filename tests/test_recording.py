@@ -9375,3 +9375,30 @@ class VideoCheckEndpointTests(unittest.TestCase):
         self.assertIn("Check this video", html)
         self.assertIn("function checkVideo(", html)
         self.assertIn("finderCheck(this)", html)
+
+
+class VodSummaryTests(unittest.TestCase):
+    """The read-only look at what each provider lists as video on demand."""
+
+    def test_counts_movies_series_and_categories_without_the_login(self):
+        answers = {"get_vod_categories": [{"category_name": "Action"}, {"category_name": "Comedy"}],
+                   "get_vod_streams": [{"name": "Heat"}, {"name": "Ronin"}, {"name": "Crash"}],
+                   "get_series": [{"name": "Columbo"}]}
+        with mock.patch.object(server, "_xtream_list", side_effect=lambda b, u, p, action, **k: answers[action]):
+            summary = server._vod_summary_for("http://panel.test:8080", "someuser", "somepass")
+        self.assertEqual((summary["movies"], summary["series"], summary["categories"]), (3, 1, 2))
+        self.assertEqual(summary["category_sample"], ["Action", "Comedy"])
+        text = json.dumps(summary)
+        for secret in ("panel.test", "someuser", "somepass"):
+            self.assertNotIn(secret, text)
+
+    def test_a_panel_that_does_not_answer_is_reported_not_counted_as_zero(self):
+        with mock.patch.object(server, "_xtream_list", return_value=None):
+            self.assertEqual(server._vod_summary_for("http://x", "u", "p"), {"ok": False, "why": "the panel did not answer"})
+
+    def test_the_endpoint_reports_each_provider(self):
+        server._vod_summary_cache["data"] = None
+        with mock.patch.object(server, "_vod_summary_now", return_value={"primestreams": {"ok": True, "movies": 5}, "eaglecast": {"ok": False, "why": "not set up"}}):
+            data = server.app.test_client().get("/epg-web/api/vod/summary?fresh=1").get_json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["providers"]["primestreams"]["movies"], 5)
