@@ -9313,3 +9313,65 @@ class FilmFinderEverythingTests(unittest.TestCase):
     def test_the_airing_only_box_starts_unticked(self):
         html = server.app.test_client().get("/epg-web").get_data(as_text=True)
         self.assertRegex(html, r'<input id="finder-airing" type="checkbox" onchange')
+
+
+class VideoCheckEndpointTests(unittest.TestCase):
+    """The dashboard half of "Check this video": it queues the request, the Mac mini picks it up and answers."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        patcher = mock.patch.object(server, "BASE_DIR", self.temp.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        cfg = mock.patch.object(server, "load_config", return_value={"recording_agent_token": "test-secret"})
+        cfg.start()
+        self.addCleanup(cfg.stop)
+        self.client = server.app.test_client()
+        self.agent = {"Authorization": "Bearer test-secret"}
+
+    def test_a_request_is_queued_handed_out_once_and_answered(self):
+        queued = self.client.post("/epg-web/api/plex/check", json={"title": "Liar Liar", "year": "1997"}).get_json()
+        self.assertEqual(queued["state"], "queued")
+        got = self.client.get("/epg-web/api/agent/checks", headers=self.agent).get_json()["checks"]
+        self.assertEqual([c["title"] for c in got], ["Liar Liar"])
+        again = self.client.get("/epg-web/api/agent/checks", headers=self.agent).get_json()["checks"]
+        self.assertEqual(again, [])                                   # now running, never handed out twice
+        running = self.client.get("/epg-web/api/plex/check?title=Liar+Liar&year=1997").get_json()
+        self.assertEqual(running["state"], "running")
+        self.client.post("/epg-web/api/agent/checks/done", headers=self.agent,
+                         json={"key": got[0]["key"], "ok": True, "errors": 340, "minutes": 97.0, "sample": ["bad"]})
+        done = self.client.get("/epg-web/api/plex/check?title=Liar+Liar&year=1997").get_json()
+        self.assertEqual((done["state"], done["verdict"], done["errors"]), ("done", "damaged", 340))
+        self.assertIn("Damaged", done["message"])
+
+    def test_verdicts_follow_the_library_check_limits(self):
+        self.assertEqual(server._video_verdict(0), "clean")
+        self.assertEqual(server._video_verdict(49), "minor")
+        self.assertEqual(server._video_verdict(50), "damaged")
+        self.assertEqual(server._video_verdict(None), "unreadable")
+
+    def test_a_second_press_while_it_is_running_does_not_restart_it(self):
+        self.client.post("/epg-web/api/plex/check", json={"title": "Liar Liar", "year": "1997"})
+        self.client.get("/epg-web/api/agent/checks", headers=self.agent)
+        again = self.client.post("/epg-web/api/plex/check", json={"title": "Liar Liar", "year": "1997"}).get_json()
+        self.assertEqual(again["state"], "running")
+
+    def test_a_failed_check_says_why(self):
+        self.client.post("/epg-web/api/plex/check", json={"title": "Heat", "year": "1995"})
+        key = self.client.get("/epg-web/api/agent/checks", headers=self.agent).get_json()["checks"][0]["key"]
+        self.client.post("/epg-web/api/agent/checks/done", headers=self.agent,
+                         json={"key": key, "ok": False, "message": "Plex is not mounted on the Mac mini."})
+        got = self.client.get("/epg-web/api/plex/check?title=Heat&year=1995").get_json()
+        self.assertEqual(got["state"], "error")
+        self.assertIn("not mounted", got["message"])
+
+    def test_the_recorder_endpoints_need_the_agent_token(self):
+        self.assertEqual(self.client.get("/epg-web/api/agent/checks").status_code, 401)
+        self.assertEqual(self.client.post("/epg-web/api/agent/checks/done", json={"key": "k"}).status_code, 401)
+
+    def test_the_page_has_the_buttons(self):
+        html = self.client.get("/epg-web").get_data(as_text=True)
+        self.assertIn("Check this video", html)
+        self.assertIn("function checkVideo(", html)
+        self.assertIn("finderCheck(this)", html)

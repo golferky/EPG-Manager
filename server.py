@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261223b"
+VERSION = "v20261223c"
 
 app = Flask(__name__)
 
@@ -10249,6 +10249,142 @@ def api_plex_info():
         return jsonify({'error': 'no title'}), 400
     return jsonify(_plex_copy_specs(title, _clean_year(request.args.get('year', ''))))
 
+VIDEO_CHECK_FILE = 'video_checks.json'
+VIDEO_DAMAGED_ERRORS = 50              # decode errors from this many on count as damaged (same limit as mac/check_library.py)
+VIDEO_CHECK_RESTART_SECONDS = 3 * 3600  # a check "running" for longer than this is assumed lost and may be asked again
+_video_checks_lock = threading.Lock()
+
+
+def _video_check_key(title, year):
+    return f"{fold_title(title)}|{_clean_year(year)}"
+
+
+def _read_video_checks():
+    try:
+        with open(os.path.join(BASE_DIR, VIDEO_CHECK_FILE), encoding='utf-8') as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_video_checks(data):
+    """Keep the 200 newest checks; a file that cannot be written is only logged."""
+    newest = sorted(data.items(), key=lambda kv: -float(kv[1].get('requested_ts') or 0))[:200]
+    try:
+        with open(os.path.join(BASE_DIR, VIDEO_CHECK_FILE), 'w', encoding='utf-8') as handle:
+            json.dump(dict(newest), handle)
+    except OSError as exc:
+        print(f'[video-check] could not save: {exc}')
+
+
+def _video_verdict(errors):
+    if errors is None:
+        return 'unreadable'
+    if errors >= VIDEO_DAMAGED_ERRORS:
+        return 'damaged'
+    return 'minor' if errors else 'clean'
+
+
+def _video_check_view(entry):
+    """What the page needs: the state, a verdict once finished, and plain words."""
+    if not entry:
+        return {'state': 'none'}
+    view = {k: entry.get(k) for k in ('title', 'year', 'state', 'errors', 'minutes', 'size', 'sample',
+                                      'requested_ts', 'started_ts', 'finished_ts')}
+    view['verdict'] = ''
+    state = entry.get('state')
+    if state == 'done':
+        view['verdict'] = _video_verdict(entry.get('errors'))
+        errors, minutes = entry.get('errors'), entry.get('minutes')
+        length = f' ({minutes:.0f} min)' if minutes else ''
+        if view['verdict'] == 'clean':
+            view['message'] = f'Clean: decoded start to end with no errors{length}.'
+        elif view['verdict'] == 'minor':
+            view['message'] = f'{errors} decode error(s){length}: probably a glitch or two.'
+        elif view['verdict'] == 'damaged':
+            view['message'] = f'Damaged: {errors} decode errors{length}. It will show green or blocky stretches.'
+        else:
+            view['message'] = 'The file could not be read.'
+    elif state == 'error':
+        view['message'] = entry.get('message') or 'The check could not run.'
+    elif state == 'running':
+        view['message'] = 'The Mac mini is checking it now (a full film takes a few minutes).'
+    else:
+        view['message'] = 'Waiting for the Mac mini to pick it up.'
+    return view
+
+
+@app.route('/epg-web/api/plex/check', methods=['GET', 'POST'])
+def api_plex_check():
+    """Check a film already in Plex for damaged video.  The Mac mini does the work (it has FFmpeg and the Plex
+    share): POST ``{"title", "year"}`` asks for a check, GET ``?title=&year=`` reads the latest answer.  Read-only:
+    nothing in Plex is moved, changed or deleted."""
+    data = request.get_json(silent=True) or {} if request.method == 'POST' else request.args
+    title = str(data.get('title') or '').strip()
+    if not title:
+        return jsonify({'error': 'no title'}), 400
+    year = _clean_year(data.get('year', ''))
+    key = _video_check_key(title, year)
+    with _video_checks_lock:
+        checks = _read_video_checks()
+        entry = checks.get(key)
+        if request.method == 'POST':
+            now = time.time()
+            busy = entry and entry.get('state') in ('queued', 'running') \
+                and now - float(entry.get('requested_ts') or 0) < VIDEO_CHECK_RESTART_SECONDS
+            if not busy:
+                entry = {'title': title, 'year': year, 'state': 'queued', 'requested_ts': now}
+                checks[key] = entry
+                _write_video_checks(checks)
+    return jsonify(_video_check_view(entry))
+
+
+@app.route('/epg-web/api/agent/checks', methods=['GET'])
+def api_agent_checks():
+    """The recorder asks for ONE film to check; it is marked running when handed over."""
+    if not _agent_authorized():
+        return _agent_auth_failure()
+    with _video_checks_lock:
+        checks = _read_video_checks()
+        waiting = sorted((kv for kv in checks.items() if kv[1].get('state') == 'queued'),
+                         key=lambda kv: float(kv[1].get('requested_ts') or 0))
+        if not waiting:
+            return jsonify({'ok': True, 'checks': []})
+        key, entry = waiting[0]
+        entry['state'] = 'running'
+        entry['started_ts'] = time.time()
+        _write_video_checks(checks)
+    return jsonify({'ok': True, 'checks': [{'key': key, 'title': entry.get('title', ''), 'year': entry.get('year', '')}]})
+
+
+@app.route('/epg-web/api/agent/checks/done', methods=['POST'])
+def api_agent_checks_done():
+    """The recorder's answer: ``{"key", "ok", "errors", "minutes", "size", "sample", "message"}``."""
+    if not _agent_authorized():
+        return _agent_auth_failure()
+    data = request.get_json(silent=True) or {}
+    key = str(data.get('key') or '')
+    with _video_checks_lock:
+        checks = _read_video_checks()
+        entry = checks.get(key)
+        if not entry:
+            return jsonify({'ok': False}), 404
+        entry['finished_ts'] = time.time()
+        if data.get('ok'):
+            entry['state'] = 'done'
+            entry['errors'] = data.get('errors') if isinstance(data.get('errors'), int) else None
+            for name in ('minutes', 'size'):
+                value = data.get(name)
+                entry[name] = float(value) if isinstance(value, (int, float)) else None
+            entry['sample'] = [str(line)[:200] for line in (data.get('sample') or [])[:8]]
+        else:
+            entry['state'] = 'error'
+            entry['message'] = str(data.get('message') or '')[:300]
+        _write_video_checks(checks)
+    return jsonify({'ok': True})
+
+
 @app.route('/epg-web/api/stream-info')
 def api_stream_info():
     """Return safe technical details for a recordable incoming channel.
@@ -14481,6 +14617,8 @@ tr:hover td{background:#141414;}
         <span id="pm-plex-info" style="font-size:12px;color:#a78bfa;font-family:monospace;"></span>
         <button id="pm-plex-play-btn" class="btn btn-ghost btn-sm" style="float:right;margin:0;border-color:#7c3aed;color:#c4b5fd;" onclick="playPlex(_currentProg.title)">▶ Play Plex copy</button>
         <button id="pm-plex-replace-btn" class="btn btn-ghost btn-sm" style="float:right;margin:0 8px 0 0;color:#fbbf24;border-color:#78350f;" onclick="replacePlexCopy()" title="Take this copy out of Plex and record a fresh one">Wrong movie? Replace</button>
+        <button id="pm-plex-check-btn" class="btn btn-ghost btn-sm" style="float:right;margin:0 8px 0 0;color:#93c5fd;border-color:#1e3a8a;" onclick="checkVideo(_currentProg.title, _currentInfoYear || _currentProg.year, 'pm-plex-check')" title="The Mac mini decodes the whole film and counts errors. Nothing is changed.">🔍 Check this video</button>
+        <div id="pm-plex-check" style="clear:both;font-size:12px;padding-top:6px;"></div>
       </div>
       <!-- Actual incoming stream quality, sampled from the recordable channel -->
       <div id="pm-stream-wrap" style="display:none;border-top:1px solid #17365d;padding:9px 20px;background:#0b1726;">
@@ -17041,6 +17179,48 @@ function showTip(e, p) {
     }
   }
 }
+// ── Check a film in Plex for damaged video (the Mac mini decodes it; nothing is changed) ──
+const _videoCheckTimers = {};
+function videoCheckHtml(v) {
+  if (!v || v.state === 'none') return '';
+  const colour = v.state === 'done' ? (v.verdict === 'clean' ? '#86efac' : (v.verdict === 'minor' ? '#fcd34d' : '#fca5a5'))
+               : (v.state === 'error' ? '#fca5a5' : '#93c5fd');
+  const icon = v.state === 'done' ? (v.verdict === 'clean' ? '✔ ' : (v.verdict === 'minor' ? '⚠ ' : '✖ ')) : (v.state === 'error' ? '✖ ' : '⏳ ');
+  let when = '';
+  if (v.state === 'done' && v.finished_ts) when = ' <span style="color:#64748b;">checked ' + new Date(v.finished_ts * 1000).toLocaleString() + '</span>';
+  if (v.state === 'running' && v.started_ts) when = ' <span style="color:#64748b;">running for ' + Math.max(0, Math.round((Date.now() / 1000 - v.started_ts) / 60)) + ' min</span>';
+  const sample = (v.state === 'done' && v.sample && v.sample.length && v.errors)
+    ? '<div style="color:#94a3b8;font-family:monospace;font-size:11px;margin-top:3px;">' + v.sample.map(esc).join('<br>') + '</div>' : '';
+  return '<span style="color:' + colour + ';">' + icon + esc(v.message || '') + '</span>' + when + sample;
+}
+async function showVideoCheck(title, year, boxId, keepPolling) {
+  const box = document.getElementById(boxId);
+  if (!box) return;
+  let v = null;
+  try {
+    v = await (await fetch('/epg-web/api/plex/check?title=' + encodeURIComponent(title) + '&year=' + encodeURIComponent(String(year || '').slice(0, 4)))).json();
+  } catch (e) { return; }
+  box.innerHTML = videoCheckHtml(v);
+  clearTimeout(_videoCheckTimers[boxId]);
+  if (v && (v.state === 'queued' || v.state === 'running') && keepPolling) {
+    _videoCheckTimers[boxId] = setTimeout(() => showVideoCheck(title, year, boxId, true), 5000);
+  }
+}
+async function checkVideo(title, year, boxId) {
+  const box = document.getElementById(boxId);
+  if (!box) return;
+  box.innerHTML = '<span style="color:#93c5fd;">⏳ Asking the Mac mini…</span>';
+  try {
+    const r = await fetch('/epg-web/api/plex/check', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({title: title, year: String(year || '').slice(0, 4)})});
+    box.innerHTML = videoCheckHtml(await r.json());
+  } catch (e) { box.innerHTML = '<span style="color:#fca5a5;">Could not reach the dashboard.</span>'; return; }
+  showVideoCheck(title, year, boxId, true);
+}
+function finderCheck(btn) {
+  const f = _finderFilms[parseInt(btn.dataset.i, 10)];
+  checkVideo(f.title, f.year, 'finder-check-' + btn.dataset.i);
+}
 function hideTip() { document.getElementById('tooltip').style.display='none'; }
 
 // ── Programme modal + recording ───────────────────────────────────────────────
@@ -17303,6 +17483,8 @@ async function openProg(p) {
   if (_plexHasMovie(p.title, p.year || info.year)) {
     plexWrap.style.display = 'block';
     document.getElementById('pm-plex-info').textContent = 'Plex copy found';
+    document.getElementById('pm-plex-check').innerHTML = '';
+    showVideoCheck(p.title, p.year || info.year || '', 'pm-plex-check', true);
     // File probing can take several seconds on the NAS.  It is display-only,
     // so do not hold up the live Play/Record controls for it.
     fetch(`/epg-web/api/plex/info?title=${encodeURIComponent(p.title)}&year=${encodeURIComponent(String(p.year || info.year || '').slice(0, 4))}`).then(async pr => {
@@ -18204,11 +18386,13 @@ function renderFinder() {
       : ((f.airings || []).length ? '<span style="color:#fbbf24;font-size:11px;" title="Films are recorded only from commercial-free channels">Has commercials: not recordable</span> ' : '');
     const want = (!f.on_wanted && !f.in_plex) ? '<button class="btn btn-ghost btn-sm" data-i="' + idx + '" onclick="finderWanted(this)">☆ Add to Wanted</button> ' : '';
     const like = '<button class="btn btn-ghost btn-sm" data-i="' + idx + '" onclick="finderLike(this)">More like this</button> ';
+    const check = f.in_plex ? '<button class="btn btn-ghost btn-sm" data-i="' + idx + '" onclick="finderCheck(this)" title="The Mac mini decodes the whole film and counts errors. Nothing is changed.">🔍 Check this video</button> ' : '';
     return '<div style="display:flex;gap:10px;padding:8px 0;border-top:1px solid #1e293b;align-items:flex-start;">' + poster +
       '<div style="flex:1;min-width:0;"><b>' + esc(f.title) + '</b> ' + esc(f.year) + ' ' + (f.roles && f.roles !== 'Actor' ? '<span style="color:#93c5fd;font-size:11px;">' + esc(f.roles) + '</span> ' : '') + badges +
       '<div style="color:#94a3b8;font-size:12px;">' + esc(f.overview) + '</div>' +
-      '<div style="font-size:12px;color:#cbd5e1;margin-top:3px;">' + (air || '<span style="color:#64748b;">Not in the next 14 days of the guide</span>') + '</div></div>' +
-      '<div style="white-space:nowrap;">' + rec + want + like + '<a href="' + escQ(f.imdb_search) + '" target="_blank" rel="noopener" style="font-size:12px;">IMDb</a></div></div>';
+      '<div style="font-size:12px;color:#cbd5e1;margin-top:3px;">' + (air || '<span style="color:#64748b;">Not in the next 14 days of the guide</span>') + '</div>' +
+      '<div id="finder-check-' + idx + '" style="font-size:12px;margin-top:4px;"></div></div>' +
+      '<div style="white-space:nowrap;">' + rec + want + like + check + '<a href="' + escQ(f.imdb_search) + '" target="_blank" rel="noopener" style="font-size:12px;">IMDb</a></div></div>';
   }).join('');
 }
 function finderRecord(btn) {

@@ -31,7 +31,7 @@ DEFAULT_RECORDING_TAIL_SECONDS = 45
 # Shown in the recorder's log when it connects.  Bump it with every change to the recorder,
 # the same way as the dashboard's VERSION: "v" + the date + a letter (a, b, c ...), the
 # letter starting again at "a" on a new day.
-AGENT_VERSION = "v20261217a"
+AGENT_VERSION = "v20261223a"
 TERMINAL_STATES = {
     'done', 'done_ts', 'cancelled', 'failed', 'error',
     'skipped_existing_better', 'skipped_too_short',
@@ -141,6 +141,14 @@ class AgentAPI:
     def review_done(self, rec_id, ok, message, plex_path=''):
         return self._request('POST', '/epg-web/api/agent/reviews/done',
                              {'id': rec_id, 'ok': bool(ok), 'message': message, 'plex_path': plex_path})
+
+    def video_checks(self):
+        """One Plex film the owner asked to have checked for damaged video (marked running when handed over)."""
+        return self._request('GET', '/epg-web/api/agent/checks').get('checks') or []
+
+    def video_check_done(self, key, ok, message='', **result):
+        return self._request('POST', '/epg-web/api/agent/checks/done',
+                             {'key': key, 'ok': bool(ok), 'message': message, **result})
 
     def notices_sent(self, ids):
         return self._request('POST', '/epg-web/api/agent/notices/ack', {'ids': list(ids)})
@@ -379,6 +387,8 @@ MOVIE_MAX_LATE_START_SECONDS = 30
 MOVIE_REVIEW_MAX_MISSING_SECONDS = 120
 REVIEW_REASON_PREFIX = 'Needs your review:'
 REVIEW_POLL_SECONDS = 60
+CHECK_POLL_SECONDS = 20
+VIDEO_CHECK_TIMEOUT_SECONDS = 4 * 3600
 
 
 def log_preflight_timing(job, steps, preflight_began, capture_began):
@@ -1165,6 +1175,63 @@ def file_reviewed_recordings(api, cfg):
         print(f'[review] {title} approved and filed in Plex', flush=True)
         filed += 1
     return filed
+
+
+def check_plex_video(api, cfg, item, runner=subprocess.run):
+    """Decode one film in Plex from start to end and report FFmpeg's error lines to the dashboard.
+
+    Read-only: nothing in Plex is moved, changed or deleted.  A recording of the right length can still be damaged where
+    the stream stalled, and only decoding it shows that.  The answer carries the error count, the running time, the size
+    and the first few error lines (the file's own path is left out)."""
+    key, title, year = item.get('key'), str(item.get('title') or ''), str(item.get('year') or '').strip()[:4]
+    library_root = cfg['plex_path']
+    if not plex_mount_available(library_root, cfg.get('plex_mount_marker', '')):
+        api.video_check_done(key, False, 'Plex is not mounted on the Mac mini.')
+        return
+    candidates = find_movie_candidates(cfg, library_root, title, year)
+    files = [Path(c) for c in candidates if Path(c).is_file()]
+    if not files:
+        api.video_check_done(key, False, 'No file for this film was found in Plex.')
+        return
+    target = max(files, key=lambda f: f.stat().st_size)
+    minutes = None
+    try:
+        probe = probe_media(target, cfg.get('ffprobe', 'ffprobe'), timeout=60)
+        minutes = float(probe.get('duration') or 0) / 60 or None
+    except Exception:
+        pass
+    cmd = ['nice', '-n', '10', cfg.get('ffmpeg', 'ffmpeg'), '-nostdin', '-v', 'error', '-i', str(target), '-f', 'null', '-']
+    try:
+        result = runner(cmd, capture_output=True, text=True, timeout=VIDEO_CHECK_TIMEOUT_SECONDS,
+                        stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        api.video_check_done(key, False, f'The check could not run: {type(exc).__name__}')
+        return
+    lines = [line.strip() for line in (result.stderr or '').splitlines() if line.strip()]
+    sample = [line.replace(str(target), 'the file') for line in lines[:8]]
+    api.video_check_done(key, True, errors=len(lines), minutes=minutes, size=target.stat().st_size / 1e9, sample=sample)
+    print(f'[check] {title}: {len(lines)} decode error line(s)', flush=True)
+
+
+def start_video_check(api, cfg):
+    """Ask the dashboard for one film to check and run it on a background thread (a full decode takes minutes and
+    must never hold up recordings).  Returns the thread, or None when nothing was asked for."""
+    items = api.video_checks()
+    if not items:
+        return None
+
+    def work(item=items[0]):
+        try:
+            check_plex_video(api, cfg, item)
+        except Exception as exc:
+            print(f'[check] {exc}', file=sys.stderr, flush=True)
+            try:
+                api.video_check_done(item.get('key'), False, f'The check failed: {type(exc).__name__}')
+            except Exception:
+                pass
+    worker = threading.Thread(target=work, daemon=True, name='video-check')
+    worker.start()
+    return worker
 
 
 def plex_mount_available(plex_root, marker=''):
@@ -2164,6 +2231,8 @@ def run_agent(cfg, once=False):
     recovery_worker, recovery_asked = None, 0.0
     notices_asked = 0.0
     reviews_asked = 0.0
+    checks_asked = 0.0
+    check_worker = None
     adopted, paused_polls = False, 0
 
     def adopt_now():
@@ -2213,6 +2282,13 @@ def run_agent(cfg, once=False):
                     file_reviewed_recordings(api, cfg)
                 except Exception as exc:               # a review problem never stops a recording
                     print(f'[review] {exc}', file=sys.stderr, flush=True)
+            if not once and (check_worker is None or not check_worker.is_alive()) \
+                    and time.time() - checks_asked >= CHECK_POLL_SECONDS:
+                checks_asked = time.time()
+                try:
+                    check_worker = start_video_check(api, cfg)
+                except Exception as exc:               # a check problem never stops a recording
+                    print(f'[check] {exc}', file=sys.stderr, flush=True)
             if not once and (recovery_worker is None or not recovery_worker.is_alive()) \
                     and time.time() - recovery_asked >= FILLER_RECOVER_SECONDS:
                 recovery_asked = time.time()
