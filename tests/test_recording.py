@@ -1341,6 +1341,36 @@ class WhyAShowingCannotBeRecordedTests(unittest.TestCase):
         self.assertFalse(airing["can_record"])
         self.assertEqual(airing["record_note"], 'Eaglecast has one connection and it is busy with "Men at Work"')
 
+    def test_a_busy_showing_says_when_the_same_film_is_already_booked_elsewhere(self):
+        def resolve(*a, **k):
+            return (None, 'PrimeStreams is already scheduled for overlapping "Rocky II" and its account allows only that many streams at once.', {})
+        with tempfile.TemporaryDirectory() as temp:
+            guide_db = os.path.join(temp, "guide.db")
+            server.ensure_guide_db(guide_db)
+            conn = sqlite3.connect(guide_db)
+            for column, typedef in (("episode_title", "TEXT"), ("season_num", "INTEGER"),
+                                    ("episode_num", "INTEGER"), ("prog_type", "TEXT")):
+                conn.execute(f"ALTER TABLE guide ADD COLUMN {column} {typedef}")
+            conn.execute("INSERT INTO guide (title,channel_id,channel_name,start_utc,end_utc,episode_title,season_num,episode_num,prog_type) "
+                         "VALUES (?,?,?,?,?,?,?,?,?)",
+                         ("Rocky III", "hbo", "HBO Hits", "20990812170000", "20990812190000", "", None, None, "MV"))
+            conn.commit()
+            conn.close()
+            with mock.patch.object(server, "load_config", return_value={"guide_db_path": guide_db, "timezone": "America/New_York"}), \
+                 mock.patch.object(server, "_guide_db_path", return_value=guide_db), \
+                 mock.patch.object(server, "_resolve_recording_source", side_effect=resolve):
+                server._init_recordings_table()
+                conn = sqlite3.connect(guide_db)
+                later = server.time.time() + 86400 * 400 + 3 * 3600
+                conn.execute("INSERT INTO recordings (rec_id,title,channel,start_ts,stop_ts,status) VALUES (?,?,?,?,?,?)",
+                             ("r1", "Rocky III", "HBO HITS (WEST)", later, later + 6000, "queued"))
+                conn.commit()
+                conn.close()
+                data = server.app.test_client().get("/epg-web/api/airings?title=Rocky+III").get_json()
+        note = data["airings"][0]["record_note"]
+        self.assertIn('busy with "Rocky II"', note)
+        self.assertIn("already booked: HBO HITS (WEST)", note)
+
     def test_a_recordable_showing_has_no_note(self):
         data = self._airings(lambda *a, **k: ("url", None, {"provider": "eaglecast"}))
         self.assertTrue(data["airings"][0]["can_record"])
