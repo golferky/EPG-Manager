@@ -9402,3 +9402,62 @@ class VodSummaryTests(unittest.TestCase):
             data = server.app.test_client().get("/epg-web/api/vod/summary?fresh=1").get_json()
         self.assertTrue(data["ok"])
         self.assertEqual(data["providers"]["primestreams"]["movies"], 5)
+
+
+class VodTabTests(unittest.TestCase):
+    """The VOD tab: Eaglecast's film list, browse and search only."""
+
+    def setUp(self):
+        self.movies = [
+            {"id": "1", "name": "EN - Dune Part One (2021)", "title": "Dune Part One", "year": "2021", "cat": "10", "icon": "", "rating": "8", "added": 300, "ext": "mp4"},
+            {"id": "2", "name": "EN  - The Color Of Money (1986) (MULTI) PAUL NEWMAN", "title": "The Color Of Money", "year": "1986", "cat": "10", "icon": "", "rating": "7", "added": 200, "ext": "mkv"},
+            {"id": "3", "name": "EN - Heat (1995)", "title": "Heat", "year": "1995", "cat": "11", "icon": "", "rating": "8", "added": 100, "ext": "mp4"},
+        ]
+        patch = mock.patch.dict(server._vod_catalog, {"at": time.time(), "loading": False, "error": "", "movies": self.movies,
+                                                       "categories": [{"id": "10", "name": "Drama", "count": 2}, {"id": "11", "name": "Action", "count": 1}]})
+        patch.start()
+        self.addCleanup(patch.stop)
+        plex = mock.patch.object(server, "_plex_wanted_title_index", return_value={"movie_versions": {(server._norm_plex_show("Heat"), "1995")}, "unyearred_movies": set()})
+        plex.start()
+        self.addCleanup(plex.stop)
+        self.client = server.app.test_client()
+
+    def test_names_are_cleaned_into_title_and_year(self):
+        self.assertEqual(server._vod_split_name("EN  - The Color Of Money (1986) (MULTI) PAUL NEWMAN"), ("The Color Of Money", "1986"))
+        self.assertEqual(server._vod_split_name("|EN| Heat (1995)"), ("Heat", "1995"))
+        self.assertEqual(server._vod_split_name("EN - Dune Part One (2021)"), ("Dune Part One", "2021"))
+        self.assertEqual(server._vod_split_name("Plain Title"), ("Plain Title", ""))
+
+    def test_a_category_and_search_narrow_the_list_and_newest_comes_first(self):
+        data = self.client.get("/epg-web/api/vod/movies?category=10").get_json()
+        self.assertEqual([m["title"] for m in data["movies"]], ["Dune Part One", "The Color Of Money"])
+        data = self.client.get("/epg-web/api/vod/movies?q=heat").get_json()
+        self.assertEqual([m["title"] for m in data["movies"]], ["Heat"])
+
+    def test_films_already_in_plex_are_marked_and_can_be_hidden(self):
+        data = self.client.get("/epg-web/api/vod/movies").get_json()
+        self.assertEqual({m["title"]: m["in_plex"] for m in data["movies"]}, {"Dune Part One": False, "The Color Of Money": False, "Heat": True})
+        hidden = self.client.get("/epg-web/api/vod/movies?hide_plex=1").get_json()
+        self.assertNotIn("Heat", [m["title"] for m in hidden["movies"]])
+        self.assertEqual(hidden["total"], 2)
+
+    def test_a_remake_in_plex_does_not_hide_the_other_film(self):
+        self.movies.append({"id": "4", "name": "Heat (1986)", "title": "Heat", "year": "1986", "cat": "11", "icon": "", "rating": "", "added": 50, "ext": "mp4"})
+        data = self.client.get("/epg-web/api/vod/movies?q=heat").get_json()
+        self.assertEqual({m["year"]: m["in_plex"] for m in data["movies"]}, {"1995": True, "1986": False})
+
+    def test_adult_categories_are_never_listed(self):
+        self.assertTrue(server._VOD_ADULT_CATEGORY.search("XXX MOVIES"))
+        self.assertTrue(server._VOD_ADULT_CATEGORY.search("|EN| ADULT 18+"))
+        self.assertFalse(server._VOD_ADULT_CATEGORY.search("TOP IMDB/OSCAR MOVIES"))
+
+    def test_the_reply_never_carries_the_provider_address_or_login(self):
+        text = self.client.get("/epg-web/api/vod/movies").get_data(as_text=True)
+        self.assertNotIn("username", text)
+        self.assertNotIn("password", text)
+
+    def test_the_page_has_the_tab(self):
+        html = self.client.get("/epg-web").get_data(as_text=True)
+        self.assertIn("switchTab('vod')", html)
+        self.assertIn('id="pane-vod"', html)
+        self.assertIn("function loadVod(", html)
