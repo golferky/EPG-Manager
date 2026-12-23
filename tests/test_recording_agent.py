@@ -4043,3 +4043,59 @@ class FilmReviewAgentTests(unittest.TestCase):
         self.assertTrue(message.startswith(recording_agent.REVIEW_REASON_PREFIX))
         self.assertNotIn("ended early", message.lower())
         self.assertEqual(quality["review"]["state"], "pending")
+
+
+class CheckPlexVideoTests(unittest.TestCase):
+    """The owner's "Check this video" button: the recorder decodes a film in Plex and reports what FFmpeg says."""
+
+    def _setup(self, temp, name="Liar Liar (1997)"):
+        movie = Path(temp) / "Movies" / name
+        movie.mkdir(parents=True)
+        (movie / "Liar Liar (1997).mp4").write_bytes(b"x" * 1000)
+        return {"plex_path": str(Path(temp) / "Movies"), "ffmpeg": "ffmpeg", "ffprobe": "ffprobe"}
+
+    def test_reports_the_error_lines_and_runtime(self):
+        api = mock.Mock()
+        with tempfile.TemporaryDirectory() as temp:
+            cfg = self._setup(temp)
+            runner = mock.Mock(return_value=mock.Mock(stderr="error one\n\nerror two\n"))
+            with mock.patch.object(recording_agent, "probe_media", return_value={"duration": 5820.0}):
+                recording_agent.check_plex_video(api, cfg, {"key": "liarliar|1997", "title": "Liar Liar", "year": "1997"}, runner)
+        args, kwargs = api.video_check_done.call_args
+        self.assertEqual(args[:2], ("liarliar|1997", True))
+        self.assertEqual(kwargs["errors"], 2)
+        self.assertAlmostEqual(kwargs["minutes"], 97.0)
+        self.assertEqual(kwargs["sample"], ["error one", "error two"])
+        command = runner.call_args[0][0]
+        self.assertIn("-nostdin", command)
+        self.assertEqual(runner.call_args[1]["stdin"], subprocess.DEVNULL)
+
+    def test_a_clean_film_has_zero_errors(self):
+        api = mock.Mock()
+        with tempfile.TemporaryDirectory() as temp:
+            cfg = self._setup(temp)
+            with mock.patch.object(recording_agent, "probe_media", return_value={}):
+                recording_agent.check_plex_video(api, cfg, {"key": "k", "title": "Liar Liar", "year": "1997"},
+                                                 mock.Mock(return_value=mock.Mock(stderr="")))
+        self.assertEqual(api.video_check_done.call_args[1]["errors"], 0)
+
+    def test_a_film_that_is_not_in_plex_is_reported_not_guessed(self):
+        api = mock.Mock()
+        with tempfile.TemporaryDirectory() as temp:
+            cfg = self._setup(temp)
+            recording_agent.check_plex_video(api, cfg, {"key": "k", "title": "Heat", "year": "1995"}, mock.Mock())
+        args = api.video_check_done.call_args[0]
+        self.assertFalse(args[1])
+        self.assertIn("No file", args[2])
+
+    def test_the_wrong_year_is_a_different_film(self):
+        api = mock.Mock()
+        with tempfile.TemporaryDirectory() as temp:
+            cfg = self._setup(temp)
+            recording_agent.check_plex_video(api, cfg, {"key": "k", "title": "Liar Liar", "year": "2005"}, mock.Mock())
+        self.assertFalse(api.video_check_done.call_args[0][1])
+
+    def test_nothing_is_asked_for_when_the_dashboard_has_no_request(self):
+        api = mock.Mock()
+        api.video_checks.return_value = []
+        self.assertIsNone(recording_agent.start_video_check(api, {}))
