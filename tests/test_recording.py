@@ -9461,3 +9461,83 @@ class VodTabTests(unittest.TestCase):
         self.assertIn("switchTab('vod')", html)
         self.assertIn('id="pane-vod"', html)
         self.assertIn("function loadVod(", html)
+
+
+class VodPlayTests(unittest.TestCase):
+    """Play for a VOD film: a relay through the dashboard, so the player never sees Eaglecast's address or login."""
+
+    FILM = {"id": "777", "name": "EN - Heat (1995)", "title": "Heat", "year": "1995", "cat": "10", "icon": "", "rating": "8", "added": 1, "ext": "mkv"}
+
+    def setUp(self):
+        patch = mock.patch.dict(server._vod_catalog, {"at": time.time(), "loading": False, "error": "", "movies": [self.FILM],
+                                                       "categories": [{"id": "10", "name": "Drama", "count": 1}]})
+        patch.start()
+        self.addCleanup(patch.stop)
+        cfg = mock.patch.object(server, "_load_eaglecast_test_config",
+                                return_value={"server_url": "http://panel.test:8080", "username": "someuser", "password": "somepass"})
+        cfg.start()
+        self.addCleanup(cfg.stop)
+        for name, value in (("_eaglecast_enabled", True), ("_viewing_blocked_by_recording", None), ("_xtream_connection_counts", (0, 1))):
+            patcher = mock.patch.object(server, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.client = server.app.test_client()
+
+    def test_the_playlist_points_at_the_relay_and_hides_the_login(self):
+        reply = self.client.get("/epg-web/api/play/playlist.m3u?vod_id=777&title=Heat")
+        self.assertEqual(reply.status_code, 200)
+        text = reply.get_data(as_text=True)
+        self.assertIn("/epg-web/api/play/vod?stream_id=777", text)
+        for secret in ("panel.test", "someuser", "somepass"):
+            self.assertNotIn(secret, text)
+
+    def test_a_film_that_is_not_listed_is_refused(self):
+        self.assertEqual(self.client.get("/epg-web/api/play/playlist.m3u?vod_id=999").status_code, 404)
+        self.assertEqual(self.client.get("/epg-web/api/play/vod?stream_id=999").status_code, 404)
+
+    def test_a_recording_on_the_connection_wins_over_watching(self):
+        with mock.patch.object(server, "_viewing_blocked_by_recording", return_value=("The Flash", time.time() - 60)):
+            playlist = self.client.get("/epg-web/api/play/playlist.m3u?vod_id=777")
+            relay = self.client.get("/epg-web/api/play/vod?stream_id=777")
+        self.assertEqual(playlist.status_code, 400)
+        self.assertIn("The Flash", playlist.get_json()["error"])
+        self.assertEqual(relay.status_code, 409)
+
+    def test_a_connection_already_in_use_is_explained(self):
+        with mock.patch.object(server, "_xtream_connection_counts", return_value=(1, 1)):
+            reply = self.client.get("/epg-web/api/play/playlist.m3u?vod_id=777")
+        self.assertEqual(reply.status_code, 400)
+        self.assertIn("one connection", reply.get_json()["error"])
+
+    def test_the_relay_passes_the_range_through_and_keeps_the_address_private(self):
+        seen = {}
+
+        class Upstream:
+            status = 206
+            headers = {"Content-Type": "video/x-matroska", "Content-Range": "bytes 100-103/5000", "Content-Length": "4", "Accept-Ranges": "bytes"}
+            def __init__(self):
+                self.data = [b"abcd", b""]
+            def read(self, n):
+                return self.data.pop(0)
+            def close(self):
+                seen["closed"] = True
+
+        def fake_open(request, timeout=0):
+            seen["url"] = request.full_url
+            seen["range"] = request.get_header("Range")
+            return Upstream()
+        with mock.patch("urllib.request.urlopen", side_effect=fake_open):
+            reply = self.client.get("/epg-web/api/play/vod?stream_id=777", headers={"Range": "bytes=100-103"})
+            body = reply.get_data()
+        self.assertEqual(reply.status_code, 206)
+        self.assertEqual(body, b"abcd")
+        self.assertEqual(seen["range"], "bytes=100-103")
+        self.assertIn("/movie/someuser/somepass/777.mkv", seen["url"])     # the login is used server-side only
+        self.assertEqual(reply.headers["Content-Range"], "bytes 100-103/5000")
+        self.assertNotIn("panel.test", str(dict(reply.headers)))
+        self.assertTrue(seen["closed"])
+
+    def test_the_card_has_a_play_button(self):
+        html = self.client.get("/epg-web").get_data(as_text=True)
+        self.assertIn("function vodPlay(", html)
+        self.assertIn('onclick="vodPlay(this)"', html)
