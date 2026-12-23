@@ -1371,6 +1371,41 @@ class WhyAShowingCannotBeRecordedTests(unittest.TestCase):
         self.assertIn('busy with "Rocky II"', note)
         self.assertIn("already booked: HBO HITS (WEST)", note)
 
+    def test_an_airing_on_now_is_judged_from_now_for_record_remaining(self):
+        from datetime import datetime, timedelta, timezone
+        calls = []
+        now = datetime.now(timezone.utc)
+        start = (now - timedelta(minutes=10)).strftime("%Y%m%d%H%M%S")
+        end = (now + timedelta(minutes=90)).strftime("%Y%m%d%H%M%S")
+
+        def resolve(channel_id, start_ts, stop_ts, *a, **k):
+            calls.append(start_ts)
+            if start_ts < now.timestamp() - 60:      # the whole airing touches a booking that has just ended
+                return (None, 'PrimeStreams is already scheduled for overlapping "Rocky II" and its account allows only that many streams at once.', {})
+            return ("url", None, {"provider": "primestreams"})
+        with tempfile.TemporaryDirectory() as temp:
+            guide_db = os.path.join(temp, "guide.db")
+            server.ensure_guide_db(guide_db)
+            conn = sqlite3.connect(guide_db)
+            for column, typedef in (("episode_title", "TEXT"), ("season_num", "INTEGER"),
+                                    ("episode_num", "INTEGER"), ("prog_type", "TEXT")):
+                conn.execute(f"ALTER TABLE guide ADD COLUMN {column} {typedef}")
+            conn.execute("INSERT INTO guide (title,channel_id,channel_name,start_utc,end_utc,episode_title,season_num,episode_num,prog_type) "
+                         "VALUES (?,?,?,?,?,?,?,?,?)", ("Rocky III", "hbo", "HBO", start, end, "", None, None, "MV"))
+            conn.commit()
+            conn.close()
+            with mock.patch.object(server, "load_config", return_value={"guide_db_path": guide_db, "timezone": "America/New_York"}), \
+                 mock.patch.object(server, "_resolve_recording_source", side_effect=resolve):
+                data = server.app.test_client().get("/epg-web/api/airings?title=Rocky+III").get_json()
+        airing = data["airings"][0]
+        self.assertTrue(airing["on_now"])
+        self.assertTrue(airing["can_record"], airing["record_note"])
+        self.assertEqual(airing["record_note"], "")
+
+    def test_the_record_remaining_button_needs_can_record(self):
+        html = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertIn("} else if (featPS.can_record) {\n            rBtn.textContent = '● Record remaining'", html)
+
     def test_a_recordable_showing_has_no_note(self):
         data = self._airings(lambda *a, **k: ("url", None, {"provider": "eaglecast"}))
         self.assertTrue(data["airings"][0]["can_record"])

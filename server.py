@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261223a"
+VERSION = "v20261223b"
 
 app = Flask(__name__)
 
@@ -11175,6 +11175,12 @@ def api_airings():
             stream_quality = _saved_stream_quality(r['channel_id']) or {}
             on_now = su.timestamp() <= now_ts < eu.timestamp()
             can_play, play_note = _airing_play_state(r['channel_id'], r['channel_name'], on_now, stream_error)
+            # "Record remaining" records from now, so an airing that is on now is judged from now on: a booking that
+            # ended a minute after this airing began (Rocky II, then Rocky III, Dec 23) is no longer in the way.
+            record_error = stream_error
+            if on_now and stream_error:
+                _url2, record_error, _debug2 = _resolve_recording_source(
+                    r['channel_id'], min(max(su.timestamp(), now_ts), eu.timestamp() - 1), eu.timestamp())
             airings.append({
                 'channel_id':   r['channel_id'],
                 'channel_name': r['channel_name'],
@@ -11183,10 +11189,10 @@ def api_airings():
                 'start_fmt':    sl.strftime('%a %b %-d, %-I:%M %p'),
                 'stop_fmt':     el.strftime('%-I:%M %p'),
                 'can_play':     can_play,
-                'can_record':   (not stream_error and not _is_foreign_recording_feed(r['channel_name'])
+                'can_record':   (not record_error and not _is_foreign_recording_feed(r['channel_name'])
                                  and not _film_on_commercial_channel(r['prog_type'], r['category'], r['channel_name'])),
                 # Plain words for why it cannot be recorded (the window hid such showings without a word)
-                'record_note':  (_play_blocked_note(stream_error) if stream_error else
+                'record_note':  (_play_blocked_note(record_error) if record_error else
                                  ('automatic recording skips foreign-language channels'
                                   if _is_foreign_recording_feed(r['channel_name']) else
                                   (COMMERCIAL_FILM_NOTE
@@ -12996,8 +13002,11 @@ def api_record():
         'year': film_year or (_wanted_series_year(title) if is_series_request else ''),
         'private': bool(wants_private and not is_series_request),
     }
+    # An airing that has already begun (Record remaining) is recorded from now on, so the connection is checked from
+    # now on too, not from the airing's start, which a booking that just ended would still touch.
+    _check_from = min(max(float(start_ts), time.time()), float(stop_ts) - 1)
     _url, stream_error, stream_debug = _resolve_recording_source(
-        channel_id, start_ts, stop_ts, preferred_provider=requested_provider)
+        channel_id, _check_from, stop_ts, preferred_provider=requested_provider)
     if stream_error:
         return jsonify({'ok': False, 'error': stream_error}), 400
     rec['stream_id'] = str(stream_debug.get('stream_id') or '')
@@ -17475,7 +17484,7 @@ async function openProg(p) {
         if (featPS.on_now) {
           if (recMap[key]) {
             rBtn.textContent = '● Recording'; rBtn.disabled = true; rBtn.style.display = '';
-          } else if (featPS.can_play) {
+          } else if (featPS.can_record) {
             rBtn.textContent = '● Record remaining'; rBtn.disabled = false; rBtn.style.display = '';
             rBtn.onclick = () => recordAiring(featPS, p.title, rBtn, true);
           } else {
@@ -17493,7 +17502,7 @@ async function openProg(p) {
 
       // The showing that was clicked is not recordable (for example its only connection is booked then): say why,
       // instead of quietly offering a later one.
-      if (selectedAiring && !selectedAiring.on_now && !selectedAiring.can_record && selectedAiring.record_note) {
+      if (selectedAiring && !selectedAiring.can_record && selectedAiring.record_note) {
         const whyRec = document.getElementById('pm-record-why');
         whyRec.textContent = '⏱ This showing (' + selectedAiring.start_fmt + ', ' + selectedAiring.channel_name + ') cannot be recorded: ' + selectedAiring.record_note + '.';
         whyRec.style.display = 'block';
