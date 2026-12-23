@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261223e"
+VERSION = "v20261223f"
 
 app = Flask(__name__)
 
@@ -4155,6 +4155,103 @@ def api_vod_movies():
     out = [dict(m, in_plex=in_plex(m), imdb_search='https://www.imdb.com/find/?q=' + quote_plus(m['title'] + (' ' + m['year'] if m['year'] else '')))
            for m in chunk]
     return jsonify({'loading': loading, 'error': error, 'total': total, 'page': page, 'pages': pages, 'movies': out})
+
+
+def _vod_find(stream_id):
+    """The catalogued film with this id, or None.  Only films in the (adult-free) catalog can be relayed."""
+    wanted = str(stream_id or '')
+    if not wanted:
+        return None
+    _vod_ensure_catalog()
+    with _vod_catalog_lock:
+        return next((m for m in _vod_catalog['movies'] if m['id'] == wanted), None)
+
+
+def _eaglecast_vod_url(stream_id, extension='mp4'):
+    """Eaglecast's address for one VOD film.  Internal only: it holds the login, so it never leaves the dashboard."""
+    cfg = _load_eaglecast_test_config()
+    if not all(cfg.get(key) for key in ('server_url', 'username', 'password')):
+        return None
+    from urllib.parse import quote
+    ext = re.sub(r'[^A-Za-z0-9]', '', str(extension or 'mp4')) or 'mp4'
+    return (f"{cfg['server_url'].rstrip('/')}/movie/{quote(str(cfg['username']), safe='')}"
+            f"/{quote(str(cfg['password']), safe='')}/{quote(str(stream_id), safe='')}.{ext}")
+
+
+def _vod_play_problem():
+    """Why a film cannot be watched right now (a plain sentence), or '' when it can.  Eaglecast allows one connection."""
+    if not _eaglecast_enabled():
+        return 'Eaglecast is switched off.'
+    blocked = _viewing_blocked_by_recording('eaglecast')
+    if blocked:
+        return _recording_priority_message(blocked)
+    eagle = _load_eaglecast_test_config()
+    if all(eagle.get(k) for k in ('server_url', 'username', 'password')):
+        counts = _xtream_connection_counts(eagle['server_url'], eagle['username'], eagle['password'], timeout=6)
+        if counts and counts[0] >= counts[1]:
+            return ('Eaglecast already has its one connection open (is it playing on the Firestick or another device?). '
+                    'Stop that first.')
+    return ''
+
+
+@app.route('/epg-web/api/play/vod')
+def api_play_vod():
+    """Relay one VOD film from Eaglecast to the player, with seeking (Range requests).  The player never receives the
+    provider's address or login, and the relay ends by itself when a recording needs the Eaglecast connection."""
+    import urllib.request as _ureq
+    import urllib.error as _uerr
+    from flask import Response, stream_with_context
+    item = _vod_find(request.args.get('stream_id', ''))
+    if not item:
+        return jsonify({'error': 'That film is not in the VOD list.'}), 404
+    url = _eaglecast_vod_url(item['id'], item['ext'])
+    if not url:
+        return jsonify({'error': 'Eaglecast is not set up on this dashboard.'}), 503
+    blocked = _viewing_blocked_by_recording('eaglecast')
+    if blocked:
+        return jsonify({'error': _recording_priority_message(blocked)}), 409
+    headers = {'User-Agent': 'VLC/3.0'}
+    if request.headers.get('Range'):
+        headers['Range'] = request.headers['Range']
+    try:
+        upstream = _ureq.urlopen(_ureq.Request(url, headers=headers), timeout=20)
+    except _uerr.HTTPError as exc:
+        return jsonify({'error': 'Eaglecast refused the film (it may already have its connection open).'}), (416 if exc.code == 416 else 502)
+    except Exception:
+        return jsonify({'error': 'Could not open the film on Eaglecast.'}), 502
+
+    def _relay():
+        with _relays_lock:
+            _relay_counter[0] += 1
+            relay_id = _relay_counter[0]
+            _relays[relay_id] = time.time()
+        last_check = time.time()
+        try:
+            while True:
+                chunk = upstream.read(262144)
+                if not chunk:
+                    break
+                with _relays_lock:
+                    _relays[relay_id] = time.time()
+                yield chunk
+                if time.time() - last_check >= PLAY_GUARD_CHECK_SECONDS:
+                    last_check = time.time()
+                    if _viewing_blocked_by_recording('eaglecast'):
+                        break           # a recording needs this connection: let go of it
+        finally:
+            upstream.close()
+            with _relays_lock:
+                _relays.pop(relay_id, None)
+
+    status = getattr(upstream, 'status', 200) or 200
+    reply = Response(stream_with_context(_relay()), status=status,
+                     mimetype=upstream.headers.get('Content-Type') or ('video/x-matroska' if item['ext'] == 'mkv' else 'video/mp4'))
+    for name in ('Content-Length', 'Content-Range', 'Accept-Ranges'):
+        if upstream.headers.get(name):
+            reply.headers[name] = upstream.headers[name]
+    reply.headers.setdefault('Accept-Ranges', 'bytes')
+    reply.headers['Cache-Control'] = 'no-store'
+    return reply
 
 
 VOD_SUMMARY_CACHE_SECONDS = 600
@@ -11920,8 +12017,16 @@ def api_play_playlist():
     channel_id = request.args.get("channel_id", "")
     plex_title = request.args.get("plex_title", "")
     eaglecast_id = request.args.get("eaglecast_id", "")
+    vod_id = request.args.get("vod_id", "")
     title = re.sub(r'[\r\n]+', ' ', request.args.get("title", "") or channel_id or plex_title).strip()[:100]
-    if plex_title:
+    if vod_id:
+        if not _vod_find(vod_id):
+            return jsonify({"error": "That film is not in the VOD list."}), 404
+        problem = _vod_play_problem()
+        if problem:
+            return jsonify({"error": problem}), 400
+        url = request.host_url.rstrip('/') + '/epg-web/api/play/vod?stream_id=' + quote(str(vod_id))
+    elif plex_title:
         url = request.host_url.rstrip('/') + '/epg-web/api/plex/stream?title=' + quote(plex_title)
     elif eaglecast_id:
         # Only feeds in the live-sports catalogue may be handed out.
@@ -15200,7 +15305,7 @@ tr:hover td{background:#141414;}
   <div class="card" style="margin-bottom:12px;">
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
       <h2 style="margin:0;">🎞 Video on demand</h2>
-      <span style="font-size:12px;color:#64748b;">Eaglecast's movie library. Read-only: nothing is recorded or downloaded from here.</span>
+      <span style="font-size:12px;color:#64748b;">Eaglecast's movie library. Play opens the film in your player; nothing is recorded or downloaded from here.</span>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px;">
       <input id="vod-q" type="text" placeholder="Search titles…" style="min-width:240px;" onkeydown="if(event.key==='Enter'){vodPage=1;loadVod(false);}">
@@ -15510,6 +15615,14 @@ async function loadVod(first) {
   } catch (e) { status.textContent = 'Could not reach the dashboard.'; }
 }
 function vodBadPoster(img) { img.style.visibility = 'hidden'; }
+function vodRelayUrl(id) { return window.location.origin + '/epg-web/api/play/vod?stream_id=' + encodeURIComponent(id); }
+function vodPlay(btn) {
+  const id = btn.dataset.id, title = btn.dataset.title;
+  // iPhone and iPad must open VLC straight from the tap, so no check first; the relay explains if it must refuse.
+  if (isAppleMobile()) { _vlcNavigate(vlcLaunchUrl(vodRelayUrl(id))); return; }
+  if (playerPref() === 'vlc') { openInVlc({vod_id: id, title: title}); return; }
+  openBrowserPlayer({title: title, src: vodRelayUrl(id), live: false});
+}
 function renderVod(d) {
   const grid = document.getElementById('vod-grid');
   grid.innerHTML = d.movies.map(m => {
@@ -15518,7 +15631,8 @@ function renderVod(d) {
     const badge = m.in_plex ? '<span style="color:#86efac;font-size:11px;">In Plex</span>' : '';
     const rating = m.rating && m.rating !== '0' ? '<span style="color:#fcd34d;font-size:11px;">★ ' + esc(m.rating) + '</span>' : '';
     return '<div style="font-size:12px;">' + poster + '<div style="margin-top:4px;"><b>' + esc(m.title) + '</b> ' + esc(m.year) + '</div>' +
-      '<div>' + badge + ' ' + rating + ' <a href="' + escQ(m.imdb_search) + '" target="_blank" rel="noopener">IMDb</a></div></div>';
+      '<div>' + badge + ' ' + rating + ' <a href="' + escQ(m.imdb_search) + '" target="_blank" rel="noopener">IMDb</a></div>' +
+      '<div style="margin-top:4px;"><button class="btn btn-primary btn-sm" data-id="' + escQ(m.id) + '" data-title="' + escQ(m.title + (m.year ? ' (' + m.year + ')' : '')) + '" onclick="vodPlay(this)">▶ Play</button></div></div>';
   }).join('');
   const pager = document.getElementById('vod-pager');
   pager.innerHTML = d.pages > 1
