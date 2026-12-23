@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261221a"
+VERSION = "v20261223a"
 
 app = Flask(__name__)
 
@@ -11244,6 +11244,32 @@ def api_airings():
                         for score, ep in _episode_match.top_candidates(a['desc'], episodes, 3)]}
     for a in airings:
         a.pop('desc', None)
+
+    # A showing that cannot be booked because the connection is busy is usually not a loss when the same film or
+    # episode is already booked at another airing (Rocky III, Dec 23: the 5:20 AM showing touched Rocky II, but the
+    # west-coast feed was already queued).  Say so, instead of only "busy".
+    if any(a.get('record_note') and not a['can_record'] for a in airings):
+        try:
+            live = ('queued', 'scheduled', 'agent_claimed', 'preflight', 'waiting', 'recording')
+            booked_conn = sqlite3.connect(_guide_db_path(), timeout=2)
+            booked = booked_conn.execute(
+                'SELECT channel, start_ts, stop_ts, season_num, episode_num FROM recordings '
+                'WHERE lower(title) IN (lower(?), lower(?)) AND stop_ts>? AND status IN (%s) ORDER BY start_ts' % ','.join('?' * len(live)),
+                [title, clean_title, time.time()] + list(live)).fetchall()
+            booked_conn.close()
+            for a in airings:
+                if a['can_record'] or not a.get('record_note'):
+                    continue
+                same = [b for b in booked
+                        if (a['season_num'] is None or b[3] in (None, '', a['season_num']))
+                        and (a['episode_num'] is None or b[4] in (None, '', a['episode_num']))
+                        and abs(float(b[1]) - a['start_ts']) > 300]
+                if same:
+                    b = same[0]
+                    when = datetime.fromtimestamp(float(b[1]), local_tz).strftime('%a %b %-d, %-I:%M %p')
+                    a['record_note'] += f'. It is already booked: {b[0]}, {when}'
+        except Exception:
+            pass
 
     # Collapse duplicate SD/XMLTV rows for the same channel family and time.
     # Prefer a playable row, then the HD-labelled guide row for display.
