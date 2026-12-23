@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261223d"
+VERSION = "v20261223e"
 
 app = Flask(__name__)
 
@@ -4017,6 +4017,144 @@ def _provider_connections_now():
     for name, entry in out.items():
         entry['holders'] = holders.get(name, [])
     return out
+
+
+VOD_CATALOG_FILE = 'vod_catalog.json'
+VOD_CATALOG_MAX_AGE_SECONDS = 12 * 3600
+VOD_PAGE_SIZE = 60
+_VOD_ADULT_CATEGORY = re.compile(r'xxx|adult|18\s*\+|porn|erotic|hentai|\bsex', re.IGNORECASE)
+_vod_catalog = {'at': 0.0, 'loading': False, 'categories': [], 'movies': [], 'error': ''}
+_vod_catalog_lock = threading.Lock()
+
+
+def _vod_split_name(name):
+    """(title, year) from a provider's VOD name such as ``EN  - The Color Of Money (1986) (MULTI) PAUL NEWMAN``:
+    the language tag in front and everything after the year's brackets is dropped."""
+    text = str(name or '').strip()
+    text = re.sub(r'^\s*\|[A-Za-z]{2,3}\|\s*-?\s*', '', text)
+    text = re.sub(r'^\s*[A-Za-z]{2,3}\s*-\s+', '', text)
+    match = re.search(r'\(((?:19|20)\d{2})\)', text)
+    if match:
+        return text[:match.start()].strip(' -'), match.group(1)
+    return re.sub(r'\s*[\(\[].*$', '', text).strip(' -'), ''
+
+
+def _vod_compact(movie):
+    title, year = _vod_split_name(movie.get('name'))
+    year = year or _clean_year(movie.get('year', ''))
+    try:
+        added = int(movie.get('added') or 0)
+    except (TypeError, ValueError):
+        added = 0
+    return {'id': str(movie.get('stream_id') or ''), 'name': str(movie.get('name') or '')[:120], 'title': title, 'year': year,
+            'cat': str(movie.get('category_id') or ''), 'icon': str(movie.get('stream_icon') or '')[:300],
+            'rating': str(movie.get('rating') or '')[:6], 'added': added, 'ext': str(movie.get('container_extension') or 'mp4')[:6]}
+
+
+def _vod_load_catalog_file():
+    try:
+        with open(os.path.join(BASE_DIR, VOD_CATALOG_FILE), encoding='utf-8') as handle:
+            data = json.load(handle)
+        if isinstance(data, dict) and data.get('movies'):
+            return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _vod_refresh_catalog():
+    """Fetch the whole VOD movie list from Eaglecast (tens of thousands of rows, so it is kept in memory and in a file and
+    refreshed every 12 hours).  Read-only; opens no stream."""
+    eagle = _load_eaglecast_test_config()
+    if not all(eagle.get(k) for k in ('server_url', 'username', 'password')):
+        with _vod_catalog_lock:
+            _vod_catalog.update(loading=False, error='Eaglecast is not set up.')
+        return
+    base, user, password = eagle['server_url'], eagle['username'], eagle['password']
+    categories = _xtream_list(base, user, password, 'get_vod_categories', timeout=60)
+    movies = _xtream_list(base, user, password, 'get_vod_streams', timeout=300)
+    with _vod_catalog_lock:
+        if movies is None or categories is None:
+            _vod_catalog.update(loading=False, error='Eaglecast did not answer.')
+            return
+        cats = [{'id': str(c.get('category_id')), 'name': str(c.get('category_name') or '')}
+                for c in categories if isinstance(c, dict) and not _VOD_ADULT_CATEGORY.search(str(c.get('category_name') or ''))]
+        allowed = {c['id'] for c in cats}
+        compact = [_vod_compact(m) for m in movies if isinstance(m, dict) and str(m.get('category_id') or '') in allowed]
+        counts = {}
+        for item in compact:
+            counts[item['cat']] = counts.get(item['cat'], 0) + 1
+        for c in cats:
+            c['count'] = counts.get(c['id'], 0)
+        _vod_catalog.update(at=time.time(), loading=False, error='', categories=[c for c in cats if c['count']], movies=compact)
+        snapshot = {'at': _vod_catalog['at'], 'categories': _vod_catalog['categories'], 'movies': compact}
+    try:
+        with open(os.path.join(BASE_DIR, VOD_CATALOG_FILE), 'w', encoding='utf-8') as handle:
+            json.dump(snapshot, handle)
+    except OSError as exc:
+        print(f'[vod] could not save the catalog: {exc}')
+
+
+def _vod_ensure_catalog():
+    """Start (never wait for) a catalog refresh when it is missing or older than 12 hours.  Returns True while loading."""
+    with _vod_catalog_lock:
+        if not _vod_catalog['movies']:
+            saved = _vod_load_catalog_file()
+            if saved:
+                _vod_catalog.update(at=float(saved.get('at') or 0), categories=saved.get('categories') or [],
+                                    movies=saved.get('movies') or [])
+        stale = time.time() - _vod_catalog['at'] > VOD_CATALOG_MAX_AGE_SECONDS
+        if stale and not _vod_catalog['loading']:
+            _vod_catalog['loading'] = True
+            _vod_catalog['error'] = ''
+            threading.Thread(target=_vod_refresh_catalog, daemon=True, name='vod-catalog').start()
+        return _vod_catalog['loading'] and not _vod_catalog['movies']
+
+
+@app.route('/epg-web/api/vod/categories')
+def api_vod_categories():
+    loading = _vod_ensure_catalog()
+    with _vod_catalog_lock:
+        return jsonify({'loading': loading, 'error': _vod_catalog['error'], 'categories': list(_vod_catalog['categories']),
+                        'total': len(_vod_catalog['movies'])})
+
+
+@app.route('/epg-web/api/vod/movies')
+def api_vod_movies():
+    """A page of Eaglecast's VOD films: ``?category=&q=&page=1&hide_plex=1``.  Each carries ``in_plex``.  Read-only."""
+    loading = _vod_ensure_catalog()
+    category = request.args.get('category', '').strip()
+    query = request.args.get('q', '').strip().lower()
+    hide_plex = request.args.get('hide_plex') == '1'
+    try:
+        page = max(1, int(request.args.get('page', '1')))
+    except ValueError:
+        page = 1
+    with _vod_catalog_lock:
+        movies = _vod_catalog['movies']
+        error = _vod_catalog['error']
+    plex = _plex_wanted_title_index()
+    versions, unyeared = plex.get('movie_versions', set()), plex.get('unyearred_movies', set())
+
+    def in_plex(item):
+        key = _norm_plex_show(item['title'])
+        return bool(key and ((key, item['year']) in versions or key in unyeared))
+
+    rows = [m for m in movies if (not category or m['cat'] == category) and (not query or query in m['title'].lower())]
+    if query:
+        rows.sort(key=lambda m: (not m['title'].lower().startswith(query), -m['added']))
+    else:
+        rows.sort(key=lambda m: -m['added'])
+    flagged = [(m, in_plex(m)) for m in rows] if hide_plex else None
+    if hide_plex:
+        rows = [m for m, have in flagged if not have]
+    total = len(rows)
+    pages = max(1, -(-total // VOD_PAGE_SIZE))
+    page = min(page, pages)
+    chunk = rows[(page - 1) * VOD_PAGE_SIZE: page * VOD_PAGE_SIZE]
+    out = [dict(m, in_plex=in_plex(m), imdb_search='https://www.imdb.com/find/?q=' + quote_plus(m['title'] + (' ' + m['year'] if m['year'] else '')))
+           for m in chunk]
+    return jsonify({'loading': loading, 'error': error, 'total': total, 'page': page, 'pages': pages, 'movies': out})
 
 
 VOD_SUMMARY_CACHE_SECONDS = 600
@@ -14487,6 +14625,7 @@ tr:hover td{background:#141414;}
   <div class="tab" onclick="switchTab('storage')">💾 Storage</div>
   <div class="tab" onclick="switchTab('planner')">🗓 Planner</div>
   <div class="tab" onclick="switchTab('reports')">📊 Reports</div>
+  <div class="tab" onclick="switchTab('vod')">🎞 VOD</div>
 </nav>
 
 <!-- GUIDE -->
@@ -15056,6 +15195,25 @@ tr:hover td{background:#141414;}
   <div class="tt-plex" id="tt-plex" style="display:none;margin-top:5px;padding-top:5px;border-top:1px solid #2d1f5e;font-size:10px;color:#a78bfa;font-family:monospace;"></div>
 </div>
 
+<!-- VOD -->
+<div id="pane-vod" class="pane">
+  <div class="card" style="margin-bottom:12px;">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <h2 style="margin:0;">🎞 Video on demand</h2>
+      <span style="font-size:12px;color:#64748b;">Eaglecast's movie library. Read-only: nothing is recorded or downloaded from here.</span>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px;">
+      <input id="vod-q" type="text" placeholder="Search titles…" style="min-width:240px;" onkeydown="if(event.key==='Enter'){vodPage=1;loadVod(false);}">
+      <select id="vod-cat" onchange="vodPage=1;loadVod(false)" style="max-width:320px;"><option value="">All categories</option></select>
+      <label style="font-size:13px;"><input type="checkbox" id="vod-hide-plex" onchange="vodPage=1;loadVod(false)"> Hide films I already have</label>
+      <button class="btn btn-primary btn-sm" onclick="vodPage=1;loadVod(false)">Search</button>
+    </div>
+    <div id="vod-status" style="font-size:12px;color:#94a3b8;margin-top:8px;"></div>
+  </div>
+  <div id="vod-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;"></div>
+  <div id="vod-pager" style="display:flex;gap:8px;align-items:center;justify-content:center;margin:14px 0;"></div>
+</div>
+
 <!-- STORAGE -->
 <div id="pane-reports" class="pane">
   <div class="card" style="margin-bottom:12px;">
@@ -15289,7 +15447,7 @@ setInterval(loadStorageBar, 5 * 60 * 1000); // refresh every 5 min
 
 // ── Tabs ──────────────────────────────────────────────────────────────────────
 function switchTab(name) {
-  const names = ['guide','recommendations','channels','247','schedule','plex-series','health','conversions','storage','planner','reports'];
+  const names = ['guide','recommendations','channels','247','schedule','plex-series','health','conversions','storage','planner','reports','vod'];
   document.querySelectorAll('.tab').forEach((t,i) =>
     t.classList.toggle('active', names[i] === name));
   document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
@@ -15311,8 +15469,64 @@ function loadTabContent(name) {
   if (name === 'storage') loadStorageTab();
   if (name === 'planner') loadPlanner();
   if (name === 'reports') { loadReports(); loadSeriesCompleteness(); }
+  if (name === 'vod') loadVod(true);
 }
 function refreshCurrentTab() { loadTabContent(_currentTab); }
+
+// ── VOD tab (Eaglecast's movie library; browse and search only) ──────────────
+var vodPage = 1;
+var vodCategoriesLoaded = false;
+var vodTimer = null;
+async function loadVod(first) {
+  const status = document.getElementById('vod-status');
+  if (!status) return;
+  if (first) vodPage = 1;
+  clearTimeout(vodTimer);
+  try {
+    if (!vodCategoriesLoaded) {
+      const c = await (await fetch('/epg-web/api/vod/categories')).json();
+      if (c.categories && c.categories.length) {
+        const sel = document.getElementById('vod-cat');
+        c.categories.slice().sort((a, b) => a.name.localeCompare(b.name)).forEach(cat => {
+          const o = document.createElement('option');
+          o.value = cat.id; o.textContent = cat.name + ' (' + cat.count + ')';
+          sel.appendChild(o);
+        });
+        vodCategoriesLoaded = true;
+      }
+    }
+    const params = new URLSearchParams({
+      q: document.getElementById('vod-q').value.trim(), category: document.getElementById('vod-cat').value,
+      page: String(vodPage), hide_plex: document.getElementById('vod-hide-plex').checked ? '1' : '0'});
+    const d = await (await fetch('/epg-web/api/vod/movies?' + params.toString())).json();
+    if (d.loading) {
+      status.textContent = 'Loading the movie list from Eaglecast (about a minute the first time)…';
+      vodTimer = setTimeout(() => loadVod(false), 5000);
+      return;
+    }
+    if (d.error && !d.total) { status.textContent = d.error; document.getElementById('vod-grid').innerHTML = ''; return; }
+    status.textContent = d.total + ' film(s)' + (d.pages > 1 ? ', page ' + d.page + ' of ' + d.pages : '');
+    renderVod(d);
+  } catch (e) { status.textContent = 'Could not reach the dashboard.'; }
+}
+function vodBadPoster(img) { img.style.visibility = 'hidden'; }
+function renderVod(d) {
+  const grid = document.getElementById('vod-grid');
+  grid.innerHTML = d.movies.map(m => {
+    const poster = m.icon ? '<img src="' + escQ(m.icon) + '" loading="lazy" referrerpolicy="no-referrer" style="width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:6px;background:#1e293b;" onerror="vodBadPoster(this)">'
+      : '<div style="width:100%;aspect-ratio:2/3;background:#1e293b;border-radius:6px;"></div>';
+    const badge = m.in_plex ? '<span style="color:#86efac;font-size:11px;">In Plex</span>' : '';
+    const rating = m.rating && m.rating !== '0' ? '<span style="color:#fcd34d;font-size:11px;">★ ' + esc(m.rating) + '</span>' : '';
+    return '<div style="font-size:12px;">' + poster + '<div style="margin-top:4px;"><b>' + esc(m.title) + '</b> ' + esc(m.year) + '</div>' +
+      '<div>' + badge + ' ' + rating + ' <a href="' + escQ(m.imdb_search) + '" target="_blank" rel="noopener">IMDb</a></div></div>';
+  }).join('');
+  const pager = document.getElementById('vod-pager');
+  pager.innerHTML = d.pages > 1
+    ? '<button class="btn btn-ghost btn-sm" ' + (d.page <= 1 ? 'disabled' : '') + ' onclick="vodPage=' + (d.page - 1) + ';loadVod(false)">◀ Previous</button>' +
+      '<span style="font-size:12px;color:#94a3b8;">Page ' + d.page + ' of ' + d.pages + '</span>' +
+      '<button class="btn btn-ghost btn-sm" ' + (d.page >= d.pages ? 'disabled' : '') + ' onclick="vodPage=' + (d.page + 1) + ';loadVod(false)">Next ▶</button>' : '';
+  window.scrollTo(0, 0);
+}
 
 // ── Settings ──────────────────────────────────────────────────────────────────
 async function openSettings() {
