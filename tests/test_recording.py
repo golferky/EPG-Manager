@@ -9756,3 +9756,32 @@ class VodUnlabelledForeignTitleTests(unittest.TestCase):
         for title in ("The Godfather", "Mr. Wonderful", "Sea Devils", "Die Hard", "Con Air", "Sin City", "Ma",
                       "La La Land (2016)", "Le Mans '66", "The Further Mis-Adventures of Cliff Booth"):
             self.assertTrue(server._vod_is_english(title, ""), title)
+
+
+class VodForeignCategoryTests(unittest.TestCase):
+    def _items(self):
+        fr = ["Les Gendarmes", "Tombe Du Ciel", "Ni Vue Ni Connue", "Le Boucher", "Un Homme", "Sauvons Les Meubles"]
+        it = ["Ultimo Schiaffo", "Forastera", "Bombonera", "Il Capo", "Della Vita", "Notte", "Giorno", "Estate", "Mare", "Sole", "Luna"]
+        en = ["Heat", "Sea Devils", "Mr. Wonderful", "Die Hard", "Con Air", "Sin City", "Ma", "Jaws", "Alien", "Rocky", "Se7en"]
+        rows = [{"cat": "9", "title": t} for t in fr + it] + [{"cat": "1", "title": t} for t in en]
+        return rows
+
+    def test_a_mostly_foreign_category_is_foreign_even_for_titles_word_matching_misses(self):
+        rows = self._items()
+        self.assertEqual(server._vod_foreign_categories(rows), {"9"})
+        self.assertTrue(server._vod_is_english("Forastera", ""))        # on its own it cannot be told
+        self.assertIn("9", server._vod_foreign_categories(rows))        # but its category gives it away
+
+    def test_movies_endpoint_hides_the_whole_foreign_category(self):
+        rows = [{"id": str(i), "name": r["title"], "title": r["title"], "year": "2025", "cat": r["cat"], "icon": "", "rating": "", "added": i, "ext": "mp4"}
+                for i, r in enumerate(self._items())]
+        cats = [{"id": "9", "name": "NEW 2025"}, {"id": "1", "name": "ACTION"}]
+        snapshot = {"movies": rows, "categories": cats, "error": "", "loading": False, "at": time.time()}
+        with mock.patch.object(server, "_vod_ensure_catalog", return_value=False), \
+             mock.patch.dict(server._vod_catalog, snapshot), \
+             mock.patch.object(server, "_plex_wanted_title_index", return_value={}):
+            titles = [m["title"] for m in server.app.test_client().get("/epg-web/api/vod/movies?english=1").get_json()["movies"]]
+            cats_out = [c["id"] for c in server.app.test_client().get("/epg-web/api/vod/categories?english=1").get_json()["categories"]]
+        self.assertNotIn("Forastera", titles)
+        self.assertIn("Heat", titles)
+        self.assertEqual(cats_out, ["1"])
