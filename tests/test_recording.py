@@ -9744,3 +9744,15 @@ class VodWindowMenuTests(unittest.TestCase):
         with mock.patch.object(server, "load_config", return_value={}):
             d = server.app.test_client().get("/epg-web/api/vod-window").get_json()
         self.assertEqual((d["enabled"], d["start_hour"], d["end_hour"]), (True, 17, 23))
+
+
+class VodUnlabelledForeignTitleTests(unittest.TestCase):
+    def test_french_titles_without_a_label_are_not_english(self):
+        for title in ("Tombe Du Ciel (2026)", "Sauvons Les Meubles", "Ni Vue Ni Connue", "Les Gendarmes",
+                      "Le Noel De Monsieur Hubert", "Groland Un Dernier Conseil", "Toutes Nos Envies", "L'ABANDON", "Amélie"):
+            self.assertFalse(server._vod_is_english(title, ""), title)
+
+    def test_english_titles_stay(self):
+        for title in ("The Godfather", "Mr. Wonderful", "Sea Devils", "Die Hard", "Con Air", "Sin City", "Ma",
+                      "La La Land (2016)", "Le Mans '66", "The Further Mis-Adventures of Cliff Booth"):
+            self.assertTrue(server._vod_is_english(title, ""), title)

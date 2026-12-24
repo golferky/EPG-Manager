@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261224g"
+VERSION = "v20261224h"
 
 app = Flask(__name__)
 
@@ -4123,6 +4123,31 @@ _VOD_FOREIGN_WORDS = re.compile(
     r'filipino|tagalog|indonesian|malay\w*|kurdish|afghan|somali|swahili|nordic|scandinavi\w*|dubbed)\b', re.IGNORECASE)
 
 
+# Words that are not English and that no English title uses on its own (French, Italian, Spanish, German, Dutch), used
+# when the provider gave a film no language label at all.  Words English also uses (die, con, sin, ma, para) are left out.
+_VOD_FOREIGN_TITLE_WORDS = frozenset('''
+le la les l un une du des de d et ou ni est sont dans pour avec sur sous chez au aux nos vos mes mon ses toutes tous
+nous vous pas elle ils qui que ce cette
+il lo gli della delle dei degli del nel nella che non per
+el los las unos una por
+der das ein eine und nicht
+het een
+'''.split())
+_VOD_FOREIGN_TITLE_ACCENTS = frozenset('àâäçéèêëîïôöùûüÿñãõáíóúßœæìò')
+_VOD_ENGLISH_EXCEPTIONS = ('la la land', 'le mans', 'el camino', 'man of la mancha', 'el dorado')
+
+
+def _vod_title_looks_foreign(title):
+    """True when an unlabelled title is clearly another language: an accented letter, or one of the function words above
+    (Tombe Du Ciel, Les Gendarmes, Ni Vue Ni Connue, Toutes Nos Envies).  A few English films with such words are kept."""
+    lowered = str(title or '').lower().strip()
+    if lowered.startswith(_VOD_ENGLISH_EXCEPTIONS):
+        return False
+    if any(c in _VOD_FOREIGN_TITLE_ACCENTS for c in lowered):
+        return True
+    return any(word in _VOD_FOREIGN_TITLE_WORDS for word in re.findall(r"[^\W\d_]+", lowered))
+
+
 def _vod_is_english(name, category_name=''):
     """True unless the provider's own labels (the tag in front of the name or of its category, a language word in the
     category) or the writing show it is not English.  A film with no label at all is taken as English."""
@@ -4137,6 +4162,9 @@ def _vod_is_english(name, category_name=''):
     if _VOD_FOREIGN_WORDS.search(str(category_name or '')):
         return False
     if any(ord(c) > 0x24F and c.isalpha() for c in str(name or '')):
+        return False
+    title = _vod_split_name(name)[0]
+    if title and _vod_title_looks_foreign(title):
         return False
     return True
 
