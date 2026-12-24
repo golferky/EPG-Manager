@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261224e"
+VERSION = "v20261224f"
 
 app = Flask(__name__)
 
@@ -3064,12 +3064,12 @@ def _primestreams_source(channel_id, start_ts, stop_ts, exclude_rec_id=''):
     return _stream_url(channel_id, 'primestreams')
 
 
-VOD_WINDOW_DEFAULT = (17, 22)
+VOD_WINDOW_DEFAULT = (17, 23)
 
 
 def _vod_window_hours():
     """(start_hour, end_hour) of the evening hours kept free on Eaglecast for watching VOD, or None when switched off.
-    Setting ``vod_window`` ``{"enabled": true, "start_hour": 17, "end_hour": 22}``; the default is 5 PM to 10 PM."""
+    Setting ``vod_window`` ``{"enabled": true, "start_hour": 17, "end_hour": 23}``; the default is 5 PM to 11 PM."""
     try:
         setting = load_config().get('vod_window')
     except Exception:
@@ -3117,7 +3117,7 @@ def _vod_window_text():
 @app.route('/epg-web/api/vod-window', methods=['GET', 'POST'])
 def api_vod_window():
     """Read or set the evening hours kept free on Eaglecast for VOD: POST {"enabled": false} or
-    {"enabled": true, "start_hour": 17, "end_hour": 22}."""
+    {"enabled": true, "start_hour": 17, "end_hour": 23}."""
     if request.method == 'POST':
         body = request.json or {}
         cfg = load_config()
