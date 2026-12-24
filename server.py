@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261224d"
+VERSION = "v20261224e"
 
 app = Flask(__name__)
 
@@ -3064,6 +3064,85 @@ def _primestreams_source(channel_id, start_ts, stop_ts, exclude_rec_id=''):
     return _stream_url(channel_id, 'primestreams')
 
 
+VOD_WINDOW_DEFAULT = (17, 22)
+
+
+def _vod_window_hours():
+    """(start_hour, end_hour) of the evening hours kept free on Eaglecast for watching VOD, or None when switched off.
+    Setting ``vod_window`` ``{"enabled": true, "start_hour": 17, "end_hour": 22}``; the default is 5 PM to 10 PM."""
+    try:
+        setting = load_config().get('vod_window')
+    except Exception:
+        setting = None
+    if setting is False or (isinstance(setting, dict) and setting.get('enabled') is False):
+        return None
+    start, end = VOD_WINDOW_DEFAULT
+    if isinstance(setting, dict):
+        try:
+            start, end = int(setting.get('start_hour', start)), int(setting.get('end_hour', end))
+        except (TypeError, ValueError):
+            pass
+    if not (0 <= start < end <= 24):
+        return VOD_WINDOW_DEFAULT
+    return start, end
+
+
+def _in_vod_window(start_ts, stop_ts):
+    """True when a recording from start_ts to stop_ts touches the evening VOD hours on any day (dashboard time zone)."""
+    hours = _vod_window_hours()
+    if not hours or not start_ts or not stop_ts:
+        return False
+    try:
+        first, last = _local_dt(float(start_ts)), _local_dt(float(stop_ts))
+    except (TypeError, ValueError):
+        return False
+    day = first.replace(hour=0, minute=0, second=0, microsecond=0)
+    while day <= last:
+        window_start = day.replace(hour=hours[0])
+        window_end = day.replace(hour=0) + timedelta(hours=hours[1])
+        if first < window_end and last > window_start:
+            return True
+        day += timedelta(days=1)
+    return False
+
+
+def _vod_window_text():
+    hours = _vod_window_hours()
+    if not hours:
+        return ''
+    fmt = lambda h: datetime(2000, 1, 1, h % 24).strftime('%-I %p')
+    return f'{fmt(hours[0])} to {fmt(hours[1])}'
+
+
+@app.route('/epg-web/api/vod-window', methods=['GET', 'POST'])
+def api_vod_window():
+    """Read or set the evening hours kept free on Eaglecast for VOD: POST {"enabled": false} or
+    {"enabled": true, "start_hour": 17, "end_hour": 22}."""
+    if request.method == 'POST':
+        body = request.json or {}
+        cfg = load_config()
+        current = cfg.get('vod_window') if isinstance(cfg.get('vod_window'), dict) else {}
+        new = dict(current)
+        if 'enabled' in body:
+            if not isinstance(body['enabled'], bool):
+                return jsonify({'error': 'send {"enabled": true} or {"enabled": false}'}), 400
+            new['enabled'] = body['enabled']
+        for key in ('start_hour', 'end_hour'):
+            if key in body:
+                try:
+                    new[key] = int(body[key])
+                except (TypeError, ValueError):
+                    return jsonify({'error': key + ' must be a whole hour, 0 to 24'}), 400
+        start, end = new.get('start_hour', VOD_WINDOW_DEFAULT[0]), new.get('end_hour', VOD_WINDOW_DEFAULT[1])
+        if not (0 <= start < end <= 24):
+            return jsonify({'error': 'start_hour must be before end_hour, both 0 to 24'}), 400
+        cfg['vod_window'] = new
+        save_config(cfg)
+    hours = _vod_window_hours()
+    return jsonify({'enabled': bool(hours), 'start_hour': (hours or VOD_WINDOW_DEFAULT)[0],
+                    'end_hour': (hours or VOD_WINDOW_DEFAULT)[1], 'text': _vod_window_text()})
+
+
 def _resolve_recording_source(channel_id, start_ts, stop_ts, exclude_rec_id='',
                               preferred_provider=None):
     """Resolve a recording source, honoring a source explicitly chosen in the UI."""
@@ -3071,6 +3150,14 @@ def _resolve_recording_source(channel_id, start_ts, stop_ts, exclude_rec_id='',
         return _primestreams_source(channel_id, start_ts, stop_ts, exclude_rec_id)
     eaglecast_stream = _eaglecast_stream_for_channel(channel_id)
     eaglecast_exists = bool(eaglecast_stream)
+    if eaglecast_exists and preferred_provider != 'eaglecast' and _in_vod_window(start_ts, stop_ts):
+        # The evening hours are kept free on Eaglecast for watching VOD: use PrimeStreams when it can take this
+        # recording, and fall back to Eaglecast when it cannot (a recording always wins the connection).
+        url, error, debug = _primestreams_source(channel_id, start_ts, stop_ts, exclude_rec_id)
+        if not error:
+            debug['fallback_reason'] = (f'Eaglecast is kept free for watching VOD from {_vod_window_text()}. '
+                                        'Using PrimeStreams instead; quality may be lower.')
+            return url, None, debug
     if eaglecast_exists:
         quarantined = _is_quarantined_eaglecast_stream(eaglecast_stream)
         conflict = _eaglecast_overlap(start_ts, stop_ts, exclude_rec_id)
@@ -4317,6 +4404,7 @@ def _eaglecast_booking_list(limit=15):
 def api_vod_availability():
     """Can a VOD film be played now, and if not, why and from when; plus what is recording or booked on Eaglecast."""
     data = _vod_availability()
+    data['window'] = _vod_window_text()
     data['now'] = time.time()
     data['bookings'] = _eaglecast_booking_list()
     return jsonify(data)
@@ -4836,6 +4924,9 @@ def _rebalance_slots(apply_it):
         # A film tries Eaglecast first; an episode stays where it is unless that connection is needed.
         order = (SLOT_PROVIDERS if (_is_film_booking(row) or _prefer_eaglecast())
                  else (current,) + tuple(p for p in SLOT_PROVIDERS if p != current))
+        if _in_vod_window(row['start_ts'], row['stop_ts']):
+            # Evening hours are kept free on Eaglecast for VOD: PrimeStreams first, Eaglecast only when it cannot.
+            order = ('primestreams',) + tuple(p for p in order if p != 'primestreams')
         for provider in order:
             if provider not in placed or not available[provider] or busy(provider, row):
                 continue
@@ -15959,7 +16050,8 @@ async function vodCheckAvailability() {
     bar.style.display = '';
     bar.style.background = d.can_play ? '#052e16' : '#451a03';
     bar.style.color = d.can_play ? '#86efac' : '#fcd34d';
-    document.getElementById('vod-avail-text').textContent = (wasBusy && d.can_play ? '✅ ' : d.can_play ? '' : '⏳ ') + d.text;
+    document.getElementById('vod-avail-text').textContent = (wasBusy && d.can_play ? '✅ ' : d.can_play ? '' : '⏳ ') + d.text +
+      (d.window ? ' Eaglecast is kept free for watching from ' + d.window + ' when PrimeStreams can take the recording.' : '');
     vodRenderBookings();
     vodShowAvailabilityOnButtons();
   } catch (e) { /* keep the last answer */ }
