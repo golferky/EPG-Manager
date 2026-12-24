@@ -9549,3 +9549,68 @@ class VodAirPlayTests(unittest.TestCase):
         self.assertIn('x-webkit-airplay="allow"', html)
         self.assertIn("if (isAppleMobile() && playerPref() === 'vlc')", html)
         self.assertIn("Switch the Player button to VLC", html)
+
+
+class VodSeriesTests(unittest.TestCase):
+    SHOW = {"id": "55", "name": "EN - Columbo (1971)", "title": "Columbo", "year": "1971", "cat": "3", "icon": "", "rating": "8", "added": 5}
+    INFO = {"episodes": {"2": [{"id": "902", "episode_num": 1, "title": "Two", "container_extension": "mkv", "info": {"duration_secs": 5400}}],
+                         "1": [{"id": "901", "episode_num": 1, "title": "One", "container_extension": "mp4", "info": {"duration_secs": 3600}}]}}
+
+    def setUp(self):
+        server._vod_series_info.clear()
+        patch = mock.patch.dict(server._vod_series_cat, {"at": time.time(), "loading": False, "error": "", "series": [self.SHOW],
+                                                         "categories": [{"id": "3", "name": "Crime", "count": 1}]})
+        patch.start()
+        self.addCleanup(patch.stop)
+        cfg = mock.patch.object(server, "_load_eaglecast_test_config",
+                                return_value={"server_url": "http://panel.test:8080", "username": "someuser", "password": "somepass"})
+        cfg.start()
+        self.addCleanup(cfg.stop)
+        for name, value in (("_eaglecast_enabled", True), ("_viewing_blocked_by_recording", None), ("_xtream_connection_counts", (0, 1))):
+            patcher = mock.patch.object(server, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.return_value = json.dumps(self.INFO).encode()
+        up = mock.patch("urllib.request.urlopen", return_value=resp)
+        up.start()
+        self.addCleanup(up.stop)
+        self.client = server.app.test_client()
+
+    def test_search_finds_a_series_and_marks_plex(self):
+        with mock.patch.object(server, "_plex_wanted_title_index", return_value={"shows": {server._norm_plex_show("Columbo")}}):
+            data = self.client.get("/epg-web/api/vod/series?q=colum").get_json()
+            hidden = self.client.get("/epg-web/api/vod/series?q=colum&hide_plex=1").get_json()
+        self.assertEqual(data["total"], 1)
+        self.assertTrue(data["series"][0]["in_plex"])
+        self.assertEqual(hidden["total"], 0)
+
+    def test_episodes_come_grouped_by_season_without_the_login(self):
+        reply = self.client.get("/epg-web/api/vod/series/55")
+        data = reply.get_json()
+        self.assertEqual([s["season"] for s in data["seasons"]], [1, 2])
+        self.assertEqual(data["seasons"][0]["episodes"][0]["minutes"], 60)
+        for secret in ("panel.test", "someuser", "somepass"):
+            self.assertNotIn(secret, reply.get_data(as_text=True))
+        self.assertEqual(self.client.get("/epg-web/api/vod/series/999").status_code, 404)
+
+    def test_the_playlist_and_relay_only_accept_listed_episodes(self):
+        ok = self.client.get("/epg-web/api/play/playlist.m3u?series_id=55&episode_id=902")
+        self.assertEqual(ok.status_code, 200)
+        self.assertIn("/epg-web/api/play/vod?series_id=55&episode_id=902", ok.get_data(as_text=True))
+        self.assertNotIn("somepass", ok.get_data(as_text=True))
+        self.assertEqual(self.client.get("/epg-web/api/play/playlist.m3u?series_id=55&episode_id=1").status_code, 404)
+        self.assertEqual(self.client.get("/epg-web/api/play/vod?series_id=55&episode_id=1").status_code, 404)
+
+    def test_a_recording_wins_for_an_episode_too(self):
+        with mock.patch.object(server, "_viewing_blocked_by_recording", return_value=("The Flash", time.time() - 60)):
+            self.assertEqual(self.client.get("/epg-web/api/play/vod?series_id=55&episode_id=901").status_code, 409)
+
+    def test_episode_address_uses_the_series_path(self):
+        self.assertIn("/series/someuser/somepass/901.mp4", server._eaglecast_vod_url("901", "mp4", "series"))
+        self.assertIn("/movie/", server._eaglecast_vod_url("901", "mp4"))
+
+    def test_the_tab_has_a_series_switch(self):
+        html = self.client.get("/epg-web").get_data(as_text=True)
+        for needle in ("vodSetMode('series')", "function renderVodSeries(", "function vodPlayEpisode(", "/epg-web/api/vod/series?"):
+            self.assertIn(needle, html)
