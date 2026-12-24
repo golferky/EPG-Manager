@@ -9614,3 +9614,32 @@ class VodSeriesTests(unittest.TestCase):
         html = self.client.get("/epg-web").get_data(as_text=True)
         for needle in ("vodSetMode('series')", "function renderVodSeries(", "function vodPlayEpisode(", "/epg-web/api/vod/series?"):
             self.assertIn(needle, html)
+
+
+class VodEnglishFilterTests(unittest.TestCase):
+    def test_labels_decide_the_language(self):
+        yes = server._vod_is_english
+        self.assertTrue(yes("EN  - The Color Of Money (1986)"))
+        self.assertTrue(yes("Heat (1995)", "Action"))
+        self.assertTrue(yes("Heat", "EN - Action"))
+        self.assertFalse(yes("FR - Amelie (2001)"))
+        self.assertFalse(yes("|DE| Das Boot"))
+        self.assertFalse(yes("Heat", "FRENCH Action"))
+        self.assertFalse(yes("Heat", "|ES| Accion"))
+        self.assertFalse(yes("\u6620\u753b"))
+
+    def test_films_and_series_lists_honour_the_english_box(self):
+        films = [{"id": "1", "name": "EN - Heat (1995)", "title": "Heat", "year": "1995", "cat": "1", "icon": "", "rating": "", "added": 2, "ext": "mp4"},
+                 {"id": "2", "name": "FR - Heat (1995)", "title": "Heat", "year": "1995", "cat": "2", "icon": "", "rating": "", "added": 1, "ext": "mp4"}]
+        shows = [dict(f, id=f["id"]) for f in films]
+        cats = [{"id": "1", "name": "EN - Action", "count": 1}, {"id": "2", "name": "FR - Action", "count": 1}]
+        with mock.patch.dict(server._vod_catalog, {"at": time.time(), "loading": False, "error": "", "movies": films, "categories": cats}), \
+             mock.patch.dict(server._vod_series_cat, {"at": time.time(), "loading": False, "error": "", "series": shows, "categories": cats}):
+            client = server.app.test_client()
+            self.assertEqual(client.get("/epg-web/api/vod/movies").get_json()["total"], 2)
+            self.assertEqual(client.get("/epg-web/api/vod/movies?english=1").get_json()["total"], 1)
+            self.assertEqual(client.get("/epg-web/api/vod/series?english=1").get_json()["total"], 1)
+            self.assertEqual([c["id"] for c in client.get("/epg-web/api/vod/categories?english=1").get_json()["categories"]], ["1"])
+            self.assertEqual(len(client.get("/epg-web/api/vod/series-categories?english=1").get_json()["categories"]), 1)
+        html = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertIn('id="vod-english"', html)
