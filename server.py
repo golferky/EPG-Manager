@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261224h"
+VERSION = "v20261224i"
 
 app = Flask(__name__)
 
@@ -4169,6 +4169,32 @@ def _vod_is_english(name, category_name=''):
     return True
 
 
+VOD_FOREIGN_CATEGORY_SHARE = 0.12   # a category with this share of clearly foreign titles is a foreign-language category
+VOD_FOREIGN_CATEGORY_MIN_ITEMS = 10
+_vod_foreign_cat_cache = {}
+
+
+def _vod_foreign_categories(items):
+    """Ids of categories that are mostly another language, found from the titles in them: when 12% or more of a
+    category's titles are clearly foreign (``_vod_title_looks_foreign``), the whole category is, because the titles that
+    word-matching cannot catch (Ultimo Schiaffo, Forastera) sit in the same category as the ones it can."""
+    key = (id(items), len(items))
+    if key in _vod_foreign_cat_cache:
+        return _vod_foreign_cat_cache[key]
+    total, foreign = {}, {}
+    for item in items:
+        cat = item.get('cat', '')
+        total[cat] = total.get(cat, 0) + 1
+        if _vod_title_looks_foreign(item.get('title') or _vod_split_name(item.get('name'))[0]):
+            foreign[cat] = foreign.get(cat, 0) + 1
+    ids = {cat for cat, count in total.items()
+           if count >= VOD_FOREIGN_CATEGORY_MIN_ITEMS and foreign.get(cat, 0) / count >= VOD_FOREIGN_CATEGORY_SHARE}
+    if len(_vod_foreign_cat_cache) > 6:
+        _vod_foreign_cat_cache.clear()
+    _vod_foreign_cat_cache[key] = ids
+    return ids
+
+
 def _vod_english_categories(categories):
     """Ids of the categories that are not labelled as another language."""
     return {c['id'] for c in categories if _vod_is_english('', c.get('name', ''))}
@@ -4264,10 +4290,33 @@ def api_vod_categories():
     with _vod_catalog_lock:
         cats = list(_vod_catalog['categories'])
         if request.args.get('english') == '1':
-            keep = _vod_english_categories(cats)
+            keep = _vod_english_categories(cats) - _vod_foreign_categories(_vod_catalog['movies'])
             cats = [c for c in cats if c['id'] in keep]
         return jsonify({'loading': loading, 'error': _vod_catalog['error'], 'categories': cats,
                         'total': len(_vod_catalog['movies'])})
+
+
+@app.route('/epg-web/api/vod/foreign-categories')
+def api_vod_foreign_categories():
+    """Read-only: which film categories English only hides as mostly foreign, with their share of foreign-looking titles
+    and a few titles, plus the highest-share categories that stay (so a threshold can be judged)."""
+    _vod_ensure_catalog()
+    with _vod_catalog_lock:
+        movies = list(_vod_catalog['movies'])
+        names = {c['id']: c.get('name', '') for c in _vod_catalog['categories']}
+    stats = {}
+    for m in movies:
+        row = stats.setdefault(m['cat'], [0, 0, []])
+        row[0] += 1
+        if _vod_title_looks_foreign(m.get('title') or ''):
+            row[1] += 1
+            if len(row[2]) < 3:
+                row[2].append(m.get('title'))
+    hidden = _vod_foreign_categories(movies)
+    out = [{'category': names.get(cat, cat), 'films': n, 'foreign_looking': f, 'share': round(f / n, 2),
+            'hidden': cat in hidden, 'examples': ex} for cat, (n, f, ex) in stats.items() if n >= VOD_FOREIGN_CATEGORY_MIN_ITEMS and f]
+    out.sort(key=lambda r: -r['share'])
+    return jsonify({'threshold': VOD_FOREIGN_CATEGORY_SHARE, 'categories': out[:60]})
 
 
 @app.route('/epg-web/api/vod/movies')
@@ -4287,7 +4336,9 @@ def api_vod_movies():
         error = _vod_catalog['error']
         cat_names = {c['id']: c.get('name', '') for c in _vod_catalog['categories']}
     if english:
-        movies = [m for m in movies if _vod_is_english(m.get('name'), cat_names.get(m['cat'], ''))]
+        foreign_cats = _vod_foreign_categories(movies)
+        movies = [m for m in movies if m['cat'] not in foreign_cats
+                  and _vod_is_english(m.get('name'), cat_names.get(m['cat'], ''))]
     plex = _plex_wanted_title_index()
     versions, unyeared = plex.get('movie_versions', set()), plex.get('unyearred_movies', set())
 
@@ -4653,7 +4704,7 @@ def api_vod_series_categories():
     with _vod_series_lock:
         cats = list(_vod_series_cat['categories'])
         if request.args.get('english') == '1':
-            keep = _vod_english_categories(cats)
+            keep = _vod_english_categories(cats) - _vod_foreign_categories(_vod_series_cat['series'])
             cats = [c for c in cats if c['id'] in keep]
         return jsonify({'loading': loading, 'error': _vod_series_cat['error'], 'categories': cats,
                         'total': len(_vod_series_cat['series'])})
@@ -4677,7 +4728,9 @@ def api_vod_series():
         error = _vod_series_cat['error']
         cat_names = {c['id']: c.get('name', '') for c in _vod_series_cat['categories']}
     if english:
-        rows = [m for m in rows if _vod_is_english(m.get('name'), cat_names.get(m['cat'], ''))]
+        foreign_cats = _vod_foreign_categories(rows)
+        rows = [m for m in rows if m['cat'] not in foreign_cats
+                and _vod_is_english(m.get('name'), cat_names.get(m['cat'], ''))]
     shows = _plex_wanted_title_index().get('shows', set())
 
     def in_plex(item):
