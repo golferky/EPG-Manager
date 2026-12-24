@@ -9691,7 +9691,8 @@ class VodEveningWindowTests(unittest.TestCase):
             self.assertTrue(server._in_vod_window(self._ts(21, 30), self._ts(23)))      # starts inside
             self.assertTrue(server._in_vod_window(self._ts(15), self._ts(23)))          # spans it
             self.assertFalse(server._in_vod_window(self._ts(10), self._ts(12)))
-            self.assertFalse(server._in_vod_window(self._ts(22), self._ts(23, 30)))     # starts when it ends
+            self.assertFalse(server._in_vod_window(self._ts(23), self._ts(23, 30)))     # starts when it ends
+            self.assertTrue(server._in_vod_window(self._ts(22), self._ts(23, 30)))      # 10 to 11 PM is now covered
             self.assertFalse(server._in_vod_window(self._ts(15), self._ts(17)))         # ends when it starts
             self.assertTrue(server._in_vod_window(self._ts(23), self._ts(18, day=11)))  # overnight into next evening
 
@@ -9727,7 +9728,19 @@ class VodEveningWindowTests(unittest.TestCase):
         saved = {}
         with mock.patch.object(server, "load_config", return_value={}), mock.patch.object(server, "save_config", side_effect=lambda c: saved.update(c)):
             client = server.app.test_client()
-            self.assertEqual(client.get("/epg-web/api/vod-window").get_json()["text"], "5 PM to 10 PM")
+            self.assertEqual(client.get("/epg-web/api/vod-window").get_json()["text"], "5 PM to 11 PM")
             self.assertEqual(client.post("/epg-web/api/vod-window", json={"start_hour": 20, "end_hour": 18}).status_code, 400)
             self.assertEqual(client.post("/epg-web/api/vod-window", json={"enabled": False}).status_code, 200)
         self.assertEqual(saved["vod_window"]["enabled"], False)
+
+
+class VodWindowMenuTests(unittest.TestCase):
+    def test_page_has_the_menu(self):
+        html = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        for needle in ("vod-win-on", "vod-win-start", "vod-win-end", "vodSaveWindow", "vodLoadWindow", "/epg-web/api/vod-window"):
+            self.assertIn(needle, html)
+
+    def test_endpoint_reports_hours_for_the_menu(self):
+        with mock.patch.object(server, "load_config", return_value={}):
+            d = server.app.test_client().get("/epg-web/api/vod-window").get_json()
+        self.assertEqual((d["enabled"], d["start_hour"], d["end_hour"]), (True, 17, 23))

@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261224e"
+VERSION = "v20261224g"
 
 app = Flask(__name__)
 
@@ -3064,12 +3064,12 @@ def _primestreams_source(channel_id, start_ts, stop_ts, exclude_rec_id=''):
     return _stream_url(channel_id, 'primestreams')
 
 
-VOD_WINDOW_DEFAULT = (17, 22)
+VOD_WINDOW_DEFAULT = (17, 23)
 
 
 def _vod_window_hours():
     """(start_hour, end_hour) of the evening hours kept free on Eaglecast for watching VOD, or None when switched off.
-    Setting ``vod_window`` ``{"enabled": true, "start_hour": 17, "end_hour": 22}``; the default is 5 PM to 10 PM."""
+    Setting ``vod_window`` ``{"enabled": true, "start_hour": 17, "end_hour": 23}``; the default is 5 PM to 11 PM."""
     try:
         setting = load_config().get('vod_window')
     except Exception:
@@ -3117,7 +3117,7 @@ def _vod_window_text():
 @app.route('/epg-web/api/vod-window', methods=['GET', 'POST'])
 def api_vod_window():
     """Read or set the evening hours kept free on Eaglecast for VOD: POST {"enabled": false} or
-    {"enabled": true, "start_hour": 17, "end_hour": 22}."""
+    {"enabled": true, "start_hour": 17, "end_hour": 23}."""
     if request.method == 'POST':
         body = request.json or {}
         cfg = load_config()
@@ -15766,6 +15766,14 @@ tr:hover td{background:#141414;}
     <a href="#" onclick="vodToggleBookings();return false;" style="margin-left:10px;color:inherit;text-decoration:underline;">What is recording on Eaglecast?</a>
     <div id="vod-bookings" style="display:none;margin-top:8px;color:#e2e8f0;"></div>
   </div>
+  <div id="vod-window-box" style="font-size:12px;color:#94a3b8;margin-bottom:10px;">
+    Keep Eaglecast free for watching:
+    <select id="vod-win-on" onchange="vodSaveWindow()"><option value="1">On</option><option value="0">Off</option></select>
+    from <select id="vod-win-start" onchange="vodSaveWindow()"></select>
+    to <select id="vod-win-end" onchange="vodSaveWindow()"></select>
+    <span id="vod-win-note" style="margin-left:6px;"></span>
+    <div style="margin-top:3px;">A preference, not a block: recordings in these hours use PrimeStreams when it can take them, and Eaglecast otherwise.</div>
+  </div>
   <div id="vod-episodes" style="display:none;" class="card"></div>
   <div id="vod-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;"></div>
   <div id="vod-pager" style="display:flex;gap:8px;align-items:center;justify-content:center;margin:14px 0;"></div>
@@ -16057,6 +16065,36 @@ async function vodCheckAvailability() {
   } catch (e) { /* keep the last answer */ }
   vodAvailTimer = setTimeout(vodCheckAvailability, 30000);
 }
+function vodHourLabel(h) { return (h % 12 === 0 ? 12 : h % 12) + (h % 24 < 12 ? ' AM' : ' PM'); }
+async function vodLoadWindow() {
+  const on = document.getElementById('vod-win-on');
+  if (!on) return;
+  try {
+    const d = await (await fetch('/epg-web/api/vod-window')).json();
+    const fill = (id, from, to, value) => {
+      const el = document.getElementById(id);
+      el.innerHTML = '';
+      for (let h = from; h <= to; h++) { const o = document.createElement('option'); o.value = h; o.textContent = vodHourLabel(h); el.appendChild(o); }
+      el.value = value;
+    };
+    fill('vod-win-start', 0, 23, d.start_hour);
+    fill('vod-win-end', 1, 24, d.end_hour);
+    on.value = d.enabled ? '1' : '0';
+  } catch (e) { /* leave the menu as it is */ }
+}
+async function vodSaveWindow() {
+  const note = document.getElementById('vod-win-note');
+  const body = {enabled: document.getElementById('vod-win-on').value === '1',
+                start_hour: parseInt(document.getElementById('vod-win-start').value, 10),
+                end_hour: parseInt(document.getElementById('vod-win-end').value, 10)};
+  try {
+    const r = await fetch('/epg-web/api/vod-window', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    const d = await r.json();
+    if (!r.ok) { note.textContent = d.error || 'Not saved'; note.style.color = '#fca5a5'; await vodLoadWindow(); return; }
+    note.textContent = 'Saved. Queued bookings move at the next half-hourly pass.'; note.style.color = '#86efac';
+    vodAvailAt = 0; vodCheckAvailability();
+  } catch (e) { note.textContent = 'Not saved'; note.style.color = '#fca5a5'; }
+}
 var vodBookingsOpen = false;
 function vodToggleBookings() { vodBookingsOpen = !vodBookingsOpen; vodRenderBookings(); }
 function vodRenderBookings() {
@@ -16116,7 +16154,7 @@ async function loadVod(first) {
     window._vodEnglishRestored = true;
     try { if (localStorage.getItem('epg_vod_english') === '0') document.getElementById('vod-english').checked = false; } catch (e) {}
   }
-  if (first) { vodPage = 1; vodCheckAvailability(); }
+  if (first) { vodPage = 1; vodCheckAvailability(); vodLoadWindow(); }
   clearTimeout(vodTimer);
   try {
     if (!vodCategoriesLoaded) {
