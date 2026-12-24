@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261224b"
+VERSION = "v20261224c"
 
 app = Flask(__name__)
 
@@ -4027,6 +4027,38 @@ _vod_catalog = {'at': 0.0, 'loading': False, 'categories': [], 'movies': [], 'er
 _vod_catalog_lock = threading.Lock()
 
 
+_VOD_ENGLISH_TAGS = {'en', 'eng', 'us', 'usa', 'uk', 'gb', 'ca', 'au', 'ukeng'}
+_VOD_LANG_TAG = re.compile(r'^\s*(?:\|([A-Za-z]{2,5})\||\[([A-Za-z]{2,5})\]|([A-Za-z]{2,5})\s*(?:-|\||:)\s+)')
+_VOD_FOREIGN_WORDS = re.compile(
+    r'\b(french|german|spanish|latino|italian|portuguese|brazil\w*|arabic|turkish|russian|polish|dutch|hindi|punjabi|tamil|'
+    r'telugu|urdu|bangla|bengali|persian|farsi|korean|japanese|chinese|mandarin|cantonese|thai|vietnamese|greek|hebrew|'
+    r'swedish|norwegian|danish|finnish|romanian|albanian|bulgarian|serbian|croatian|hungarian|czech|ukrain\w*|'
+    r'filipino|tagalog|indonesian|malay\w*|kurdish|afghan|somali|swahili|nordic|scandinavi\w*|dubbed)\b', re.IGNORECASE)
+
+
+def _vod_is_english(name, category_name=''):
+    """True unless the provider's own labels (the tag in front of the name or of its category, a language word in the
+    category) or the writing show it is not English.  A film with no label at all is taken as English."""
+    for text in (name, category_name):
+        match = _VOD_LANG_TAG.match(str(text or ''))
+        if match:
+            tag = (match.group(1) or match.group(2) or match.group(3) or '').lower()
+            if tag in _VOD_ENGLISH_TAGS:
+                return True
+            if len(tag) <= 3 or tag in ('latino', 'latin'):
+                return False
+    if _VOD_FOREIGN_WORDS.search(str(category_name or '')):
+        return False
+    if any(ord(c) > 0x24F and c.isalpha() for c in str(name or '')):
+        return False
+    return True
+
+
+def _vod_english_categories(categories):
+    """Ids of the categories that are not labelled as another language."""
+    return {c['id'] for c in categories if _vod_is_english('', c.get('name', ''))}
+
+
 def _vod_split_name(name):
     """(title, year) from a provider's VOD name such as ``EN  - The Color Of Money (1986) (MULTI) PAUL NEWMAN``:
     the language tag in front and everything after the year's brackets is dropped."""
@@ -4115,7 +4147,11 @@ def _vod_ensure_catalog():
 def api_vod_categories():
     loading = _vod_ensure_catalog()
     with _vod_catalog_lock:
-        return jsonify({'loading': loading, 'error': _vod_catalog['error'], 'categories': list(_vod_catalog['categories']),
+        cats = list(_vod_catalog['categories'])
+        if request.args.get('english') == '1':
+            keep = _vod_english_categories(cats)
+            cats = [c for c in cats if c['id'] in keep]
+        return jsonify({'loading': loading, 'error': _vod_catalog['error'], 'categories': cats,
                         'total': len(_vod_catalog['movies'])})
 
 
@@ -4126,6 +4162,7 @@ def api_vod_movies():
     category = request.args.get('category', '').strip()
     query = request.args.get('q', '').strip().lower()
     hide_plex = request.args.get('hide_plex') == '1'
+    english = request.args.get('english') == '1'
     try:
         page = max(1, int(request.args.get('page', '1')))
     except ValueError:
@@ -4133,6 +4170,9 @@ def api_vod_movies():
     with _vod_catalog_lock:
         movies = _vod_catalog['movies']
         error = _vod_catalog['error']
+        cat_names = {c['id']: c.get('name', '') for c in _vod_catalog['categories']}
+    if english:
+        movies = [m for m in movies if _vod_is_english(m.get('name'), cat_names.get(m['cat'], ''))]
     plex = _plex_wanted_title_index()
     versions, unyeared = plex.get('movie_versions', set()), plex.get('unyearred_movies', set())
 
@@ -4408,7 +4448,11 @@ def _vod_find_episode(series_id, episode_id):
 def api_vod_series_categories():
     loading = _vod_ensure_series()
     with _vod_series_lock:
-        return jsonify({'loading': loading, 'error': _vod_series_cat['error'], 'categories': list(_vod_series_cat['categories']),
+        cats = list(_vod_series_cat['categories'])
+        if request.args.get('english') == '1':
+            keep = _vod_english_categories(cats)
+            cats = [c for c in cats if c['id'] in keep]
+        return jsonify({'loading': loading, 'error': _vod_series_cat['error'], 'categories': cats,
                         'total': len(_vod_series_cat['series'])})
 
 
@@ -4424,9 +4468,13 @@ def api_vod_series():
         page = max(1, int(request.args.get('page', '1')))
     except ValueError:
         page = 1
+    english = request.args.get('english') == '1'
     with _vod_series_lock:
         rows = _vod_series_cat['series']
         error = _vod_series_cat['error']
+        cat_names = {c['id']: c.get('name', '') for c in _vod_series_cat['categories']}
+    if english:
+        rows = [m for m in rows if _vod_is_english(m.get('name'), cat_names.get(m['cat'], ''))]
     shows = _plex_wanted_title_index().get('shows', set())
 
     def in_plex(item):
@@ -15529,6 +15577,7 @@ tr:hover td{background:#141414;}
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px;">
       <input id="vod-q" type="text" placeholder="Search titles…" style="min-width:240px;" onkeydown="if(event.key==='Enter'){vodPage=1;loadVod(false);}">
       <select id="vod-cat" onchange="vodPage=1;loadVod(false)" style="max-width:320px;"><option value="">All categories</option></select>
+      <label style="font-size:13px;"><input type="checkbox" id="vod-english" checked onchange="vodEnglishChanged()"> English only</label>
       <label style="font-size:13px;"><input type="checkbox" id="vod-hide-plex" onchange="vodPage=1;loadVod(false)"> <span id="vod-hide-label">Hide films I already have</span></label>
       <button class="btn btn-primary btn-sm" onclick="vodPage=1;loadVod(false)">Search</button>
     </div>
@@ -15803,6 +15852,18 @@ var vodPage = 1;
 var vodCategoriesLoaded = false;
 var vodTimer = null;
 var vodMode = 'films';
+function vodEnglishOn() {
+  const el = document.getElementById('vod-english');
+  return !el || el.checked;
+}
+function vodEnglishChanged() {
+  try { localStorage.setItem('epg_vod_english', vodEnglishOn() ? '1' : '0'); } catch (e) {}
+  vodPage = 1; vodCategoriesLoaded = false;
+  const sel = document.getElementById('vod-cat');
+  while (sel.options.length > 1) sel.remove(1);
+  sel.value = '';
+  loadVod(false);
+}
 function vodSetMode(mode) {
   if (vodMode === mode) return;
   vodMode = mode; vodPage = 1; vodCategoriesLoaded = false;
@@ -15818,11 +15879,15 @@ function vodSetMode(mode) {
 async function loadVod(first) {
   const status = document.getElementById('vod-status');
   if (!status) return;
+  if (!window._vodEnglishRestored) {
+    window._vodEnglishRestored = true;
+    try { if (localStorage.getItem('epg_vod_english') === '0') document.getElementById('vod-english').checked = false; } catch (e) {}
+  }
   if (first) vodPage = 1;
   clearTimeout(vodTimer);
   try {
     if (!vodCategoriesLoaded) {
-      const c = await (await fetch(vodMode === 'films' ? '/epg-web/api/vod/categories' : '/epg-web/api/vod/series-categories')).json();
+      const c = await (await fetch((vodMode === 'films' ? '/epg-web/api/vod/categories' : '/epg-web/api/vod/series-categories') + '?english=' + (vodEnglishOn() ? '1' : '0'))).json();
       if (c.categories && c.categories.length) {
         const sel = document.getElementById('vod-cat');
         c.categories.slice().sort((a, b) => a.name.localeCompare(b.name)).forEach(cat => {
@@ -15835,7 +15900,8 @@ async function loadVod(first) {
     }
     const params = new URLSearchParams({
       q: document.getElementById('vod-q').value.trim(), category: document.getElementById('vod-cat').value,
-      page: String(vodPage), hide_plex: document.getElementById('vod-hide-plex').checked ? '1' : '0'});
+      page: String(vodPage), hide_plex: document.getElementById('vod-hide-plex').checked ? '1' : '0',
+      english: vodEnglishOn() ? '1' : '0'});
     const d = await (await fetch((vodMode === 'films' ? '/epg-web/api/vod/movies?' : '/epg-web/api/vod/series?') + params.toString())).json();
     if (d.loading) {
       status.textContent = 'Loading the ' + (vodMode === 'films' ? 'movie' : 'series') + ' list from Eaglecast (about a minute the first time)…';
