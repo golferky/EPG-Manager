@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261223f"
+VERSION = "v20261224a"
 
 app = Flask(__name__)
 
@@ -15618,8 +15618,9 @@ function vodBadPoster(img) { img.style.visibility = 'hidden'; }
 function vodRelayUrl(id) { return window.location.origin + '/epg-web/api/play/vod?stream_id=' + encodeURIComponent(id); }
 function vodPlay(btn) {
   const id = btn.dataset.id, title = btn.dataset.title;
-  // iPhone and iPad must open VLC straight from the tap, so no check first; the relay explains if it must refuse.
-  if (isAppleMobile()) { _vlcNavigate(vlcLaunchUrl(vodRelayUrl(id))); return; }
+  // With Player: VLC, an iPhone or iPad opens VLC straight from the tap (no check first; the relay explains if it must
+  // refuse). With Player: Browser the film plays in Safari's own video player, which has a real AirPlay button.
+  if (isAppleMobile() && playerPref() === 'vlc') { _vlcNavigate(vlcLaunchUrl(vodRelayUrl(id))); return; }
   if (playerPref() === 'vlc') { openInVlc({vod_id: id, title: title}); return; }
   openBrowserPlayer({title: title, src: vodRelayUrl(id), live: false});
 }
@@ -17045,7 +17046,7 @@ async function openBrowserPlayer({title, src, live, vlcChannelId}) {
     + '<strong></strong><span><button class="btn btn-ghost btn-sm bp-m3u" style="margin:0 8px 0 0;display:none;">Open in VLC</button>'
     + '<button class="btn btn-ghost btn-sm bp-vlc" style="margin:0 8px 0 0;display:none;">Copy address</button>'
     + '<button class="btn btn-ghost btn-sm bp-close" style="margin:0;">✕ Close</button></span></div>'
-    + '<video controls autoplay playsinline style="width:100%;max-width:1100px;max-height:80vh;background:#000;"></video>'
+    + '<video controls autoplay playsinline x-webkit-airplay="allow" style="width:100%;max-width:1100px;max-height:80vh;background:#000;"></video>'
     + '<div class="bp-msg" style="color:#fca5a5;margin-top:8px;"></div>';
   o.querySelector('strong').textContent = title || '';
   o.querySelector('.bp-close').onclick = closeBrowserPlayer;
@@ -17103,7 +17104,9 @@ async function openBrowserPlayer({title, src, live, vlcChannelId}) {
       return;
     }
     msg.style.color = '#fca5a5';
-    msg.textContent = 'This browser cannot play this video format.';
+    msg.textContent = src.indexOf('/play/vod') >= 0
+      ? 'This film cannot play in the browser (it is probably an MKV, or Eaglecast refused it). Switch the Player button to VLC to play it.'
+      : 'This browser cannot play this video format.';
   };
   if (!live) { v.src = src; return; }
   try {
