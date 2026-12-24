@@ -9643,3 +9643,91 @@ class VodEnglishFilterTests(unittest.TestCase):
             self.assertEqual(len(client.get("/epg-web/api/vod/series-categories?english=1").get_json()["categories"]), 1)
         html = server.app.test_client().get("/epg-web").get_data(as_text=True)
         self.assertIn('id="vod-english"', html)
+
+
+class VodAvailabilityTests(unittest.TestCase):
+    def test_busy_then_free_in_plain_words_and_the_booking_list(self):
+        now = time.time()
+        windows = [("Horton", now - 600, now + 1200), ("Next film", now + 1250, now + 5000)]
+        with mock.patch.object(server, "_eaglecast_enabled", return_value=True), \
+             mock.patch.object(server, "_eaglecast_busy_windows", return_value=windows), \
+             mock.patch.object(server, "_viewing_blocked_by_recording", return_value=("Horton", now - 600)):
+            busy = server._vod_availability()
+        self.assertFalse(busy["can_play"])
+        self.assertIn("Horton", busy["text"])
+        self.assertIn("will be available again at", busy["text"])
+        self.assertAlmostEqual(busy["free_at"], now + 5000, delta=1)     # the next one follows within 2 minutes
+        with mock.patch.object(server, "_eaglecast_enabled", return_value=True), \
+             mock.patch.object(server, "_eaglecast_busy_windows", return_value=[("Later", now + 7200, now + 9000)]), \
+             mock.patch.object(server, "_viewing_blocked_by_recording", return_value=None):
+            free = server._vod_availability()
+        self.assertTrue(free["can_play"])
+        self.assertIn("Play is available now", free["text"])
+        self.assertIn("Later", free["text"])
+        with mock.patch.object(server, "_eaglecast_enabled", return_value=False):
+            self.assertFalse(server._vod_availability()["can_play"])
+
+    def test_endpoint_and_page(self):
+        client = server.app.test_client()
+        with mock.patch.object(server, "_eaglecast_booking_list", return_value=[{"title": "Horton", "channel": "HBO", "when": "9:00 PM", "until": "10:40 PM", "state": "recording now"}]):
+            data = client.get("/epg-web/api/vod/availability").get_json()
+        self.assertIn("can_play", data)
+        self.assertEqual(data["bookings"][0]["title"], "Horton")
+        html = client.get("/epg-web").get_data(as_text=True)
+        for needle in ("id=\"vod-avail\"", "What is recording on Eaglecast?", "function vodBlockedNow(", "vod-play"):
+            self.assertIn(needle, html)
+
+
+class VodEveningWindowTests(unittest.TestCase):
+    def _ts(self, hour, minute=0, day=10):
+        from zoneinfo import ZoneInfo
+        from datetime import datetime as _dt
+        return _dt(2027, 3, day, hour, minute, tzinfo=ZoneInfo("America/New_York")).timestamp()
+
+    def test_overlap_with_the_evening_hours(self):
+        with mock.patch.object(server, "load_config", return_value={"timezone": "America/New_York"}):
+            self.assertTrue(server._in_vod_window(self._ts(18), self._ts(19)))
+            self.assertTrue(server._in_vod_window(self._ts(16), self._ts(17, 30)))     # ends inside
+            self.assertTrue(server._in_vod_window(self._ts(21, 30), self._ts(23)))      # starts inside
+            self.assertTrue(server._in_vod_window(self._ts(15), self._ts(23)))          # spans it
+            self.assertFalse(server._in_vod_window(self._ts(10), self._ts(12)))
+            self.assertFalse(server._in_vod_window(self._ts(22), self._ts(23, 30)))     # starts when it ends
+            self.assertFalse(server._in_vod_window(self._ts(15), self._ts(17)))         # ends when it starts
+            self.assertTrue(server._in_vod_window(self._ts(23), self._ts(18, day=11)))  # overnight into next evening
+
+    def test_can_be_switched_off_or_moved(self):
+        for setting, expected in (({"vod_window": {"enabled": False}}, False), ({"vod_window": False}, False),
+                                  ({"vod_window": {"start_hour": 19, "end_hour": 23}}, True)):
+            with mock.patch.object(server, "load_config", return_value=dict({"timezone": "America/New_York"}, **setting)):
+                self.assertEqual(server._in_vod_window(self._ts(20), self._ts(21)), expected)
+        with mock.patch.object(server, "load_config", return_value={"timezone": "America/New_York", "vod_window": {"start_hour": 19, "end_hour": 23}}):
+            self.assertFalse(server._in_vod_window(self._ts(17, 30), self._ts(18, 30)))
+
+    def test_evening_recordings_prefer_primestreams_and_fall_back(self):
+        ps_ok = ("http://ps.test/x", None, {"provider": "primestreams"})
+        with mock.patch.object(server, "load_config", return_value={"timezone": "America/New_York"}), \
+             mock.patch.object(server, "_eaglecast_stream_for_channel", return_value="123"), \
+             mock.patch.object(server, "_primestreams_source", return_value=ps_ok) as ps:
+            url, err, debug = server._resolve_recording_source("c", self._ts(19), self._ts(20))
+            self.assertEqual(debug["provider"], "primestreams")
+            self.assertIn("kept free for watching VOD", debug["fallback_reason"])
+        with mock.patch.object(server, "load_config", return_value={"timezone": "America/New_York"}), \
+             mock.patch.object(server, "_eaglecast_stream_for_channel", return_value="123"), \
+             mock.patch.object(server, "_primestreams_source", return_value=(None, "PrimeStreams is already scheduled for overlapping \"X\"", {})), \
+             mock.patch.object(server, "_eaglecast_overlap", return_value=None), \
+             mock.patch.object(server, "_eaglecast_expiry", return_value=(None, "")), \
+             mock.patch.object(server, "_is_quarantined_eaglecast_stream", return_value=False), \
+             mock.patch.object(server, "_stream_url", return_value=("http://ec.test/x", None, {"provider": "eaglecast"})):
+            url, err, debug = server._resolve_recording_source("c", self._ts(19), self._ts(20))
+            self.assertEqual(debug["provider"], "eaglecast")                 # PrimeStreams could not: Eaglecast it is
+            url, err, debug = server._resolve_recording_source("c", self._ts(10), self._ts(11))
+            self.assertEqual(debug["provider"], "eaglecast")                 # daytime unchanged
+
+    def test_endpoint_sets_the_hours(self):
+        saved = {}
+        with mock.patch.object(server, "load_config", return_value={}), mock.patch.object(server, "save_config", side_effect=lambda c: saved.update(c)):
+            client = server.app.test_client()
+            self.assertEqual(client.get("/epg-web/api/vod-window").get_json()["text"], "5 PM to 10 PM")
+            self.assertEqual(client.post("/epg-web/api/vod-window", json={"start_hour": 20, "end_hour": 18}).status_code, 400)
+            self.assertEqual(client.post("/epg-web/api/vod-window", json={"enabled": False}).status_code, 200)
+        self.assertEqual(saved["vod_window"]["enabled"], False)

@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261224c"
+VERSION = "v20261224e"
 
 app = Flask(__name__)
 
@@ -3064,6 +3064,85 @@ def _primestreams_source(channel_id, start_ts, stop_ts, exclude_rec_id=''):
     return _stream_url(channel_id, 'primestreams')
 
 
+VOD_WINDOW_DEFAULT = (17, 22)
+
+
+def _vod_window_hours():
+    """(start_hour, end_hour) of the evening hours kept free on Eaglecast for watching VOD, or None when switched off.
+    Setting ``vod_window`` ``{"enabled": true, "start_hour": 17, "end_hour": 22}``; the default is 5 PM to 10 PM."""
+    try:
+        setting = load_config().get('vod_window')
+    except Exception:
+        setting = None
+    if setting is False or (isinstance(setting, dict) and setting.get('enabled') is False):
+        return None
+    start, end = VOD_WINDOW_DEFAULT
+    if isinstance(setting, dict):
+        try:
+            start, end = int(setting.get('start_hour', start)), int(setting.get('end_hour', end))
+        except (TypeError, ValueError):
+            pass
+    if not (0 <= start < end <= 24):
+        return VOD_WINDOW_DEFAULT
+    return start, end
+
+
+def _in_vod_window(start_ts, stop_ts):
+    """True when a recording from start_ts to stop_ts touches the evening VOD hours on any day (dashboard time zone)."""
+    hours = _vod_window_hours()
+    if not hours or not start_ts or not stop_ts:
+        return False
+    try:
+        first, last = _local_dt(float(start_ts)), _local_dt(float(stop_ts))
+    except (TypeError, ValueError):
+        return False
+    day = first.replace(hour=0, minute=0, second=0, microsecond=0)
+    while day <= last:
+        window_start = day.replace(hour=hours[0])
+        window_end = day.replace(hour=0) + timedelta(hours=hours[1])
+        if first < window_end and last > window_start:
+            return True
+        day += timedelta(days=1)
+    return False
+
+
+def _vod_window_text():
+    hours = _vod_window_hours()
+    if not hours:
+        return ''
+    fmt = lambda h: datetime(2000, 1, 1, h % 24).strftime('%-I %p')
+    return f'{fmt(hours[0])} to {fmt(hours[1])}'
+
+
+@app.route('/epg-web/api/vod-window', methods=['GET', 'POST'])
+def api_vod_window():
+    """Read or set the evening hours kept free on Eaglecast for VOD: POST {"enabled": false} or
+    {"enabled": true, "start_hour": 17, "end_hour": 22}."""
+    if request.method == 'POST':
+        body = request.json or {}
+        cfg = load_config()
+        current = cfg.get('vod_window') if isinstance(cfg.get('vod_window'), dict) else {}
+        new = dict(current)
+        if 'enabled' in body:
+            if not isinstance(body['enabled'], bool):
+                return jsonify({'error': 'send {"enabled": true} or {"enabled": false}'}), 400
+            new['enabled'] = body['enabled']
+        for key in ('start_hour', 'end_hour'):
+            if key in body:
+                try:
+                    new[key] = int(body[key])
+                except (TypeError, ValueError):
+                    return jsonify({'error': key + ' must be a whole hour, 0 to 24'}), 400
+        start, end = new.get('start_hour', VOD_WINDOW_DEFAULT[0]), new.get('end_hour', VOD_WINDOW_DEFAULT[1])
+        if not (0 <= start < end <= 24):
+            return jsonify({'error': 'start_hour must be before end_hour, both 0 to 24'}), 400
+        cfg['vod_window'] = new
+        save_config(cfg)
+    hours = _vod_window_hours()
+    return jsonify({'enabled': bool(hours), 'start_hour': (hours or VOD_WINDOW_DEFAULT)[0],
+                    'end_hour': (hours or VOD_WINDOW_DEFAULT)[1], 'text': _vod_window_text()})
+
+
 def _resolve_recording_source(channel_id, start_ts, stop_ts, exclude_rec_id='',
                               preferred_provider=None):
     """Resolve a recording source, honoring a source explicitly chosen in the UI."""
@@ -3071,6 +3150,14 @@ def _resolve_recording_source(channel_id, start_ts, stop_ts, exclude_rec_id='',
         return _primestreams_source(channel_id, start_ts, stop_ts, exclude_rec_id)
     eaglecast_stream = _eaglecast_stream_for_channel(channel_id)
     eaglecast_exists = bool(eaglecast_stream)
+    if eaglecast_exists and preferred_provider != 'eaglecast' and _in_vod_window(start_ts, stop_ts):
+        # The evening hours are kept free on Eaglecast for watching VOD: use PrimeStreams when it can take this
+        # recording, and fall back to Eaglecast when it cannot (a recording always wins the connection).
+        url, error, debug = _primestreams_source(channel_id, start_ts, stop_ts, exclude_rec_id)
+        if not error:
+            debug['fallback_reason'] = (f'Eaglecast is kept free for watching VOD from {_vod_window_text()}. '
+                                        'Using PrimeStreams instead; quality may be lower.')
+            return url, None, debug
     if eaglecast_exists:
         quarantined = _is_quarantined_eaglecast_stream(eaglecast_stream)
         conflict = _eaglecast_overlap(start_ts, stop_ts, exclude_rec_id)
@@ -4235,6 +4322,94 @@ def _vod_play_problem():
     return ''
 
 
+def _eaglecast_busy_windows():
+    """[(title, start_ts, stop_ts)] of recordings that hold or will hold the Eaglecast connection from now on."""
+    statuses = ('queued', 'scheduled', 'agent_claimed', 'preflight', 'waiting', 'recording')
+    try:
+        conn = sqlite3.connect(_guide_db_path(), timeout=2)
+        conn.execute('PRAGMA busy_timeout=2000')
+        rows = conn.execute(
+            "SELECT title, start_ts, stop_ts FROM recordings WHERE COALESCE(stream_provider,'primestreams')='eaglecast' "
+            "AND status IN ({}) AND stop_ts>? ORDER BY start_ts".format(','.join('?' * len(statuses))),
+            list(statuses) + [time.time()]).fetchall()
+        conn.close()
+        return [(str(t or ''), float(a or 0), float(b or 0)) for t, a, b in rows]
+    except sqlite3.Error:
+        return []
+
+
+def _vod_availability():
+    """Whether VOD can be played right now, in plain words, and when it will be: ``can_play``, ``reason``, ``free_at``
+    (timestamp or 0), ``next_at`` (when the next recording takes the connection), ``text`` (one sentence for the page).
+    Judged from recordings only (the same rule the relay applies); something outside the dashboard holding the
+    connection, such as the Firestick, is only found when a film is started."""
+    now = time.time()
+    fmt = lambda ts: _local_dt(float(ts)).strftime('%-I:%M %p').lstrip('0')
+    if not _eaglecast_enabled():
+        return {'can_play': False, 'reason': 'Eaglecast is switched off.', 'free_at': 0, 'next_at': 0,
+                'text': 'Play is not available: Eaglecast is switched off.'}
+    windows = _eaglecast_busy_windows()
+    margin = PLAY_CUTOFF_SECONDS
+    blocked = _viewing_blocked_by_recording('eaglecast')
+    if blocked:
+        title, start_ts = blocked
+        free_at = max([b for t, a, b in windows if t == title and a <= float(start_ts) + 1] or [now])
+        moved = True
+        while moved:                                  # recordings that follow close behind keep the connection
+            moved = False
+            for t, a, b in windows:
+                if a <= free_at + margin and b > free_at:
+                    free_at, moved = b, True
+        if float(start_ts) <= now:
+            reason = f'"{title}" is recording on Eaglecast now.'
+        else:
+            reason = f'"{title}" starts recording on Eaglecast at {fmt(start_ts)}.'
+        return {'can_play': False, 'reason': reason, 'free_at': free_at, 'next_at': 0,
+                'text': f'Play is not available: {reason} Play will be available again at {fmt(free_at)}.'}
+    upcoming = [a for t, a, b in windows if a > now]
+    if upcoming:
+        stop_at = min(upcoming) - margin
+        name = next(t for t, a, b in windows if a == min(upcoming))
+        return {'can_play': True, 'reason': '', 'free_at': 0, 'next_at': min(upcoming),
+                'text': f'Play is available now. "{name}" records on Eaglecast at {fmt(min(upcoming))}, so a film stops at {fmt(stop_at)}.'}
+    return {'can_play': True, 'reason': '', 'free_at': 0, 'next_at': 0,
+            'text': 'Play is available now. Nothing is booked on Eaglecast.'}
+
+
+def _eaglecast_booking_list(limit=15):
+    """What is recording or booked on Eaglecast from now on, for the VOD tab: [{title, when, until, state}]."""
+    statuses = ('queued', 'scheduled', 'agent_claimed', 'preflight', 'waiting', 'recording')
+    try:
+        conn = sqlite3.connect(_guide_db_path(), timeout=2)
+        conn.execute('PRAGMA busy_timeout=2000')
+        rows = conn.execute(
+            "SELECT title, channel_name, start_ts, stop_ts, status FROM recordings "
+            "WHERE COALESCE(stream_provider,'primestreams')='eaglecast' AND status IN ({}) AND stop_ts>? "
+            "ORDER BY start_ts LIMIT ?".format(','.join('?' * len(statuses))), list(statuses) + [time.time(), int(limit)]).fetchall()
+        conn.close()
+    except sqlite3.Error:
+        return []
+    now = time.time()
+    out = []
+    for title, channel, start_ts, stop_ts, status in rows:
+        start_ts, stop_ts = float(start_ts or 0), float(stop_ts or 0)
+        day = _local_dt(start_ts).strftime('%a %b %-d, ') if _local_dt(start_ts).date() != _local_dt(now).date() else ''
+        out.append({'title': str(title or ''), 'channel': str(channel or ''),
+                    'when': day + _local_dt(start_ts).strftime('%-I:%M %p'), 'until': _local_dt(stop_ts).strftime('%-I:%M %p'),
+                    'state': 'recording now' if (start_ts <= now or _rec_status_base(status) == 'recording') else 'booked'})
+    return out
+
+
+@app.route('/epg-web/api/vod/availability')
+def api_vod_availability():
+    """Can a VOD film be played now, and if not, why and from when; plus what is recording or booked on Eaglecast."""
+    data = _vod_availability()
+    data['window'] = _vod_window_text()
+    data['now'] = time.time()
+    data['bookings'] = _eaglecast_booking_list()
+    return jsonify(data)
+
+
 @app.route('/epg-web/api/play/vod')
 def api_play_vod():
     """Relay one VOD film from Eaglecast to the player, with seeking (Range requests).  The player never receives the
@@ -4749,6 +4924,9 @@ def _rebalance_slots(apply_it):
         # A film tries Eaglecast first; an episode stays where it is unless that connection is needed.
         order = (SLOT_PROVIDERS if (_is_film_booking(row) or _prefer_eaglecast())
                  else (current,) + tuple(p for p in SLOT_PROVIDERS if p != current))
+        if _in_vod_window(row['start_ts'], row['stop_ts']):
+            # Evening hours are kept free on Eaglecast for VOD: PrimeStreams first, Eaglecast only when it cannot.
+            order = ('primestreams',) + tuple(p for p in order if p != 'primestreams')
         for provider in order:
             if provider not in placed or not available[provider] or busy(provider, row):
                 continue
@@ -15583,6 +15761,11 @@ tr:hover td{background:#141414;}
     </div>
     <div id="vod-status" style="font-size:12px;color:#94a3b8;margin-top:8px;"></div>
   </div>
+  <div id="vod-avail" style="display:none;padding:8px 12px;border-radius:6px;margin-bottom:10px;font-size:13px;">
+    <span id="vod-avail-text"></span>
+    <a href="#" onclick="vodToggleBookings();return false;" style="margin-left:10px;color:inherit;text-decoration:underline;">What is recording on Eaglecast?</a>
+    <div id="vod-bookings" style="display:none;margin-top:8px;color:#e2e8f0;"></div>
+  </div>
   <div id="vod-episodes" style="display:none;" class="card"></div>
   <div id="vod-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;"></div>
   <div id="vod-pager" style="display:flex;gap:8px;align-items:center;justify-content:center;margin:14px 0;"></div>
@@ -15852,6 +16035,56 @@ var vodPage = 1;
 var vodCategoriesLoaded = false;
 var vodTimer = null;
 var vodMode = 'films';
+var vodAvail = null;
+var vodAvailAt = 0;
+var vodAvailTimer = null;
+async function vodCheckAvailability() {
+  clearTimeout(vodAvailTimer);
+  const pane = document.getElementById('pane-vod');
+  const bar = document.getElementById('vod-avail');
+  if (!pane || !bar || !pane.classList.contains('active') || document.hidden) { vodAvailTimer = setTimeout(vodCheckAvailability, 30000); return; }
+  try {
+    const d = await (await fetch('/epg-web/api/vod/availability')).json();
+    const wasBusy = vodAvail && !vodAvail.can_play;
+    vodAvail = d; vodAvailAt = Date.now();
+    bar.style.display = '';
+    bar.style.background = d.can_play ? '#052e16' : '#451a03';
+    bar.style.color = d.can_play ? '#86efac' : '#fcd34d';
+    document.getElementById('vod-avail-text').textContent = (wasBusy && d.can_play ? '✅ ' : d.can_play ? '' : '⏳ ') + d.text +
+      (d.window ? ' Eaglecast is kept free for watching from ' + d.window + ' when PrimeStreams can take the recording.' : '');
+    vodRenderBookings();
+    vodShowAvailabilityOnButtons();
+  } catch (e) { /* keep the last answer */ }
+  vodAvailTimer = setTimeout(vodCheckAvailability, 30000);
+}
+var vodBookingsOpen = false;
+function vodToggleBookings() { vodBookingsOpen = !vodBookingsOpen; vodRenderBookings(); }
+function vodRenderBookings() {
+  const box = document.getElementById('vod-bookings');
+  if (!box) return;
+  box.style.display = vodBookingsOpen ? '' : 'none';
+  if (!vodBookingsOpen || !vodAvail) return;
+  const list = vodAvail.bookings || [];
+  box.innerHTML = list.length
+    ? list.map(b => '<div>' + (b.state === 'recording now' ? '🔴 ' : '🕒 ') + '<b>' + esc(b.title) + '</b> ' + esc(b.channel) + ' · ' + esc(b.when) + ' to ' + esc(b.until) + ' · ' + esc(b.state) + '</div>').join('')
+    : '<div>Nothing is recording or booked on Eaglecast.</div>';
+}
+function vodShowAvailabilityOnButtons() {
+  const busy = vodAvail && !vodAvail.can_play;
+  document.querySelectorAll('#vod-grid .vod-play, #vod-episodes .vod-play').forEach(b => {
+    b.style.opacity = busy ? '0.55' : '';
+    b.title = busy ? vodAvail.text : '';
+  });
+}
+function vodBlockedNow() {
+  // The answer is at most 40 seconds old: use it so an iPhone tap can say why without waiting (the tap must open VLC at once).
+  return vodAvail && !vodAvail.can_play && Date.now() - vodAvailAt < 40000 ? vodAvail.text : '';
+}
+function vodTell(text) {
+  const status = document.getElementById('vod-status');
+  if (status) status.textContent = text;
+  alert(text);
+}
 function vodEnglishOn() {
   const el = document.getElementById('vod-english');
   return !el || el.checked;
@@ -15883,7 +16116,7 @@ async function loadVod(first) {
     window._vodEnglishRestored = true;
     try { if (localStorage.getItem('epg_vod_english') === '0') document.getElementById('vod-english').checked = false; } catch (e) {}
   }
-  if (first) vodPage = 1;
+  if (first) { vodPage = 1; vodCheckAvailability(); }
   clearTimeout(vodTimer);
   try {
     if (!vodCategoriesLoaded) {
@@ -15917,6 +16150,8 @@ function vodBadPoster(img) { img.style.visibility = 'hidden'; }
 function vodRelayUrl(id) { return window.location.origin + '/epg-web/api/play/vod?stream_id=' + encodeURIComponent(id); }
 function vodPlay(btn) {
   const id = btn.dataset.id, title = btn.dataset.title;
+  const why = vodBlockedNow();
+  if (why) { vodTell(why); return; }
   // With Player: VLC, an iPhone or iPad opens VLC straight from the tap (no check first; the relay explains if it must
   // refuse). With Player: Browser the film plays in Safari's own video player, which has a real AirPlay button.
   if (isAppleMobile() && playerPref() === 'vlc') { _vlcNavigate(vlcLaunchUrl(vodRelayUrl(id))); return; }
@@ -15926,6 +16161,8 @@ function vodPlay(btn) {
 function vodEpisodeUrl(sid, eid) { return window.location.origin + '/epg-web/api/play/vod?series_id=' + encodeURIComponent(sid) + '&episode_id=' + encodeURIComponent(eid); }
 function vodPlayEpisode(btn) {
   const sid = btn.dataset.sid, eid = btn.dataset.eid, title = btn.dataset.title;
+  const why = vodBlockedNow();
+  if (why) { vodTell(why); return; }
   if (isAppleMobile() && playerPref() === 'vlc') { _vlcNavigate(vlcLaunchUrl(vodEpisodeUrl(sid, eid))); return; }
   if (playerPref() === 'vlc') { openInVlc({series_id: sid, episode_id: eid, title: title}); return; }
   openBrowserPlayer({title: title, src: vodEpisodeUrl(sid, eid), live: false});
@@ -15946,11 +16183,12 @@ async function vodOpenSeries(btn) {
       sn.episodes.forEach(e => {
         const label = title + ' S' + String(sn.season).padStart(2, '0') + 'E' + String(e.num).padStart(2, '0') + (e.title ? ' ' + e.title : '');
         html += '<div style="display:flex;gap:8px;align-items:center;margin-top:4px;font-size:13px;">' +
-          '<button class="btn btn-primary btn-sm" data-sid="' + escQ(d.series.id) + '" data-eid="' + escQ(e.id) + '" data-title="' + escQ(label) + '" onclick="vodPlayEpisode(this)">▶</button>' +
+          '<button class="btn btn-primary btn-sm vod-play" data-sid="' + escQ(d.series.id) + '" data-eid="' + escQ(e.id) + '" data-title="' + escQ(label) + '" onclick="vodPlayEpisode(this)">▶</button>' +
           '<span>' + e.num + '. ' + esc(e.title) + '</span>' + (e.minutes ? '<span style="color:#64748b;">' + e.minutes + ' min</span>' : '') + '</div>';
       });
     });
     box.innerHTML = html;
+    vodShowAvailabilityOnButtons();
   } catch (e) { box.innerHTML = '<div style="color:#fca5a5;">Could not reach the dashboard.</div>'; }
 }
 function renderVodSeries(d) {
@@ -15980,8 +16218,9 @@ function renderVod(d) {
     const rating = m.rating && m.rating !== '0' ? '<span style="color:#fcd34d;font-size:11px;">★ ' + esc(m.rating) + '</span>' : '';
     return '<div style="font-size:12px;">' + poster + '<div style="margin-top:4px;"><b>' + esc(m.title) + '</b> ' + esc(m.year) + '</div>' +
       '<div>' + badge + ' ' + rating + ' <a href="' + escQ(m.imdb_search) + '" target="_blank" rel="noopener">IMDb</a></div>' +
-      '<div style="margin-top:4px;"><button class="btn btn-primary btn-sm" data-id="' + escQ(m.id) + '" data-title="' + escQ(m.title + (m.year ? ' (' + m.year + ')' : '')) + '" onclick="vodPlay(this)">▶ Play</button></div></div>';
+      '<div style="margin-top:4px;"><button class="btn btn-primary btn-sm vod-play" data-id="' + escQ(m.id) + '" data-title="' + escQ(m.title + (m.year ? ' (' + m.year + ')' : '')) + '" onclick="vodPlay(this)">▶ Play</button></div></div>';
   }).join('');
+  vodShowAvailabilityOnButtons();
   const pager = document.getElementById('vod-pager');
   pager.innerHTML = d.pages > 1
     ? '<button class="btn btn-ghost btn-sm" ' + (d.page <= 1 ? 'disabled' : '') + ' onclick="vodPage=' + (d.page - 1) + ';loadVod(false)">◀ Previous</button>' +
