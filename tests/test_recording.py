@@ -9643,3 +9643,36 @@ class VodEnglishFilterTests(unittest.TestCase):
             self.assertEqual(len(client.get("/epg-web/api/vod/series-categories?english=1").get_json()["categories"]), 1)
         html = server.app.test_client().get("/epg-web").get_data(as_text=True)
         self.assertIn('id="vod-english"', html)
+
+
+class VodAvailabilityTests(unittest.TestCase):
+    def test_busy_then_free_in_plain_words_and_the_booking_list(self):
+        now = time.time()
+        windows = [("Horton", now - 600, now + 1200), ("Next film", now + 1250, now + 5000)]
+        with mock.patch.object(server, "_eaglecast_enabled", return_value=True), \
+             mock.patch.object(server, "_eaglecast_busy_windows", return_value=windows), \
+             mock.patch.object(server, "_viewing_blocked_by_recording", return_value=("Horton", now - 600)):
+            busy = server._vod_availability()
+        self.assertFalse(busy["can_play"])
+        self.assertIn("Horton", busy["text"])
+        self.assertIn("will be available again at", busy["text"])
+        self.assertAlmostEqual(busy["free_at"], now + 5000, delta=1)     # the next one follows within 2 minutes
+        with mock.patch.object(server, "_eaglecast_enabled", return_value=True), \
+             mock.patch.object(server, "_eaglecast_busy_windows", return_value=[("Later", now + 7200, now + 9000)]), \
+             mock.patch.object(server, "_viewing_blocked_by_recording", return_value=None):
+            free = server._vod_availability()
+        self.assertTrue(free["can_play"])
+        self.assertIn("Play is available now", free["text"])
+        self.assertIn("Later", free["text"])
+        with mock.patch.object(server, "_eaglecast_enabled", return_value=False):
+            self.assertFalse(server._vod_availability()["can_play"])
+
+    def test_endpoint_and_page(self):
+        client = server.app.test_client()
+        with mock.patch.object(server, "_eaglecast_booking_list", return_value=[{"title": "Horton", "channel": "HBO", "when": "9:00 PM", "until": "10:40 PM", "state": "recording now"}]):
+            data = client.get("/epg-web/api/vod/availability").get_json()
+        self.assertIn("can_play", data)
+        self.assertEqual(data["bookings"][0]["title"], "Horton")
+        html = client.get("/epg-web").get_data(as_text=True)
+        for needle in ("id=\"vod-avail\"", "What is recording on Eaglecast?", "function vodBlockedNow(", "vod-play"):
+            self.assertIn(needle, html)

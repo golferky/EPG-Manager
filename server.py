@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261224c"
+VERSION = "v20261224d"
 
 app = Flask(__name__)
 
@@ -4233,6 +4233,93 @@ def _vod_play_problem():
             return ('Eaglecast already has its one connection open (is it playing on the Firestick or another device?). '
                     'Stop that first.')
     return ''
+
+
+def _eaglecast_busy_windows():
+    """[(title, start_ts, stop_ts)] of recordings that hold or will hold the Eaglecast connection from now on."""
+    statuses = ('queued', 'scheduled', 'agent_claimed', 'preflight', 'waiting', 'recording')
+    try:
+        conn = sqlite3.connect(_guide_db_path(), timeout=2)
+        conn.execute('PRAGMA busy_timeout=2000')
+        rows = conn.execute(
+            "SELECT title, start_ts, stop_ts FROM recordings WHERE COALESCE(stream_provider,'primestreams')='eaglecast' "
+            "AND status IN ({}) AND stop_ts>? ORDER BY start_ts".format(','.join('?' * len(statuses))),
+            list(statuses) + [time.time()]).fetchall()
+        conn.close()
+        return [(str(t or ''), float(a or 0), float(b or 0)) for t, a, b in rows]
+    except sqlite3.Error:
+        return []
+
+
+def _vod_availability():
+    """Whether VOD can be played right now, in plain words, and when it will be: ``can_play``, ``reason``, ``free_at``
+    (timestamp or 0), ``next_at`` (when the next recording takes the connection), ``text`` (one sentence for the page).
+    Judged from recordings only (the same rule the relay applies); something outside the dashboard holding the
+    connection, such as the Firestick, is only found when a film is started."""
+    now = time.time()
+    fmt = lambda ts: _local_dt(float(ts)).strftime('%-I:%M %p').lstrip('0')
+    if not _eaglecast_enabled():
+        return {'can_play': False, 'reason': 'Eaglecast is switched off.', 'free_at': 0, 'next_at': 0,
+                'text': 'Play is not available: Eaglecast is switched off.'}
+    windows = _eaglecast_busy_windows()
+    margin = PLAY_CUTOFF_SECONDS
+    blocked = _viewing_blocked_by_recording('eaglecast')
+    if blocked:
+        title, start_ts = blocked
+        free_at = max([b for t, a, b in windows if t == title and a <= float(start_ts) + 1] or [now])
+        moved = True
+        while moved:                                  # recordings that follow close behind keep the connection
+            moved = False
+            for t, a, b in windows:
+                if a <= free_at + margin and b > free_at:
+                    free_at, moved = b, True
+        if float(start_ts) <= now:
+            reason = f'"{title}" is recording on Eaglecast now.'
+        else:
+            reason = f'"{title}" starts recording on Eaglecast at {fmt(start_ts)}.'
+        return {'can_play': False, 'reason': reason, 'free_at': free_at, 'next_at': 0,
+                'text': f'Play is not available: {reason} Play will be available again at {fmt(free_at)}.'}
+    upcoming = [a for t, a, b in windows if a > now]
+    if upcoming:
+        stop_at = min(upcoming) - margin
+        name = next(t for t, a, b in windows if a == min(upcoming))
+        return {'can_play': True, 'reason': '', 'free_at': 0, 'next_at': min(upcoming),
+                'text': f'Play is available now. "{name}" records on Eaglecast at {fmt(min(upcoming))}, so a film stops at {fmt(stop_at)}.'}
+    return {'can_play': True, 'reason': '', 'free_at': 0, 'next_at': 0,
+            'text': 'Play is available now. Nothing is booked on Eaglecast.'}
+
+
+def _eaglecast_booking_list(limit=15):
+    """What is recording or booked on Eaglecast from now on, for the VOD tab: [{title, when, until, state}]."""
+    statuses = ('queued', 'scheduled', 'agent_claimed', 'preflight', 'waiting', 'recording')
+    try:
+        conn = sqlite3.connect(_guide_db_path(), timeout=2)
+        conn.execute('PRAGMA busy_timeout=2000')
+        rows = conn.execute(
+            "SELECT title, channel_name, start_ts, stop_ts, status FROM recordings "
+            "WHERE COALESCE(stream_provider,'primestreams')='eaglecast' AND status IN ({}) AND stop_ts>? "
+            "ORDER BY start_ts LIMIT ?".format(','.join('?' * len(statuses))), list(statuses) + [time.time(), int(limit)]).fetchall()
+        conn.close()
+    except sqlite3.Error:
+        return []
+    now = time.time()
+    out = []
+    for title, channel, start_ts, stop_ts, status in rows:
+        start_ts, stop_ts = float(start_ts or 0), float(stop_ts or 0)
+        day = _local_dt(start_ts).strftime('%a %b %-d, ') if _local_dt(start_ts).date() != _local_dt(now).date() else ''
+        out.append({'title': str(title or ''), 'channel': str(channel or ''),
+                    'when': day + _local_dt(start_ts).strftime('%-I:%M %p'), 'until': _local_dt(stop_ts).strftime('%-I:%M %p'),
+                    'state': 'recording now' if (start_ts <= now or _rec_status_base(status) == 'recording') else 'booked'})
+    return out
+
+
+@app.route('/epg-web/api/vod/availability')
+def api_vod_availability():
+    """Can a VOD film be played now, and if not, why and from when; plus what is recording or booked on Eaglecast."""
+    data = _vod_availability()
+    data['now'] = time.time()
+    data['bookings'] = _eaglecast_booking_list()
+    return jsonify(data)
 
 
 @app.route('/epg-web/api/play/vod')
@@ -15583,6 +15670,11 @@ tr:hover td{background:#141414;}
     </div>
     <div id="vod-status" style="font-size:12px;color:#94a3b8;margin-top:8px;"></div>
   </div>
+  <div id="vod-avail" style="display:none;padding:8px 12px;border-radius:6px;margin-bottom:10px;font-size:13px;">
+    <span id="vod-avail-text"></span>
+    <a href="#" onclick="vodToggleBookings();return false;" style="margin-left:10px;color:inherit;text-decoration:underline;">What is recording on Eaglecast?</a>
+    <div id="vod-bookings" style="display:none;margin-top:8px;color:#e2e8f0;"></div>
+  </div>
   <div id="vod-episodes" style="display:none;" class="card"></div>
   <div id="vod-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;"></div>
   <div id="vod-pager" style="display:flex;gap:8px;align-items:center;justify-content:center;margin:14px 0;"></div>
@@ -15852,6 +15944,55 @@ var vodPage = 1;
 var vodCategoriesLoaded = false;
 var vodTimer = null;
 var vodMode = 'films';
+var vodAvail = null;
+var vodAvailAt = 0;
+var vodAvailTimer = null;
+async function vodCheckAvailability() {
+  clearTimeout(vodAvailTimer);
+  const pane = document.getElementById('pane-vod');
+  const bar = document.getElementById('vod-avail');
+  if (!pane || !bar || !pane.classList.contains('active') || document.hidden) { vodAvailTimer = setTimeout(vodCheckAvailability, 30000); return; }
+  try {
+    const d = await (await fetch('/epg-web/api/vod/availability')).json();
+    const wasBusy = vodAvail && !vodAvail.can_play;
+    vodAvail = d; vodAvailAt = Date.now();
+    bar.style.display = '';
+    bar.style.background = d.can_play ? '#052e16' : '#451a03';
+    bar.style.color = d.can_play ? '#86efac' : '#fcd34d';
+    document.getElementById('vod-avail-text').textContent = (wasBusy && d.can_play ? '✅ ' : d.can_play ? '' : '⏳ ') + d.text;
+    vodRenderBookings();
+    vodShowAvailabilityOnButtons();
+  } catch (e) { /* keep the last answer */ }
+  vodAvailTimer = setTimeout(vodCheckAvailability, 30000);
+}
+var vodBookingsOpen = false;
+function vodToggleBookings() { vodBookingsOpen = !vodBookingsOpen; vodRenderBookings(); }
+function vodRenderBookings() {
+  const box = document.getElementById('vod-bookings');
+  if (!box) return;
+  box.style.display = vodBookingsOpen ? '' : 'none';
+  if (!vodBookingsOpen || !vodAvail) return;
+  const list = vodAvail.bookings || [];
+  box.innerHTML = list.length
+    ? list.map(b => '<div>' + (b.state === 'recording now' ? '🔴 ' : '🕒 ') + '<b>' + esc(b.title) + '</b> ' + esc(b.channel) + ' · ' + esc(b.when) + ' to ' + esc(b.until) + ' · ' + esc(b.state) + '</div>').join('')
+    : '<div>Nothing is recording or booked on Eaglecast.</div>';
+}
+function vodShowAvailabilityOnButtons() {
+  const busy = vodAvail && !vodAvail.can_play;
+  document.querySelectorAll('#vod-grid .vod-play, #vod-episodes .vod-play').forEach(b => {
+    b.style.opacity = busy ? '0.55' : '';
+    b.title = busy ? vodAvail.text : '';
+  });
+}
+function vodBlockedNow() {
+  // The answer is at most 40 seconds old: use it so an iPhone tap can say why without waiting (the tap must open VLC at once).
+  return vodAvail && !vodAvail.can_play && Date.now() - vodAvailAt < 40000 ? vodAvail.text : '';
+}
+function vodTell(text) {
+  const status = document.getElementById('vod-status');
+  if (status) status.textContent = text;
+  alert(text);
+}
 function vodEnglishOn() {
   const el = document.getElementById('vod-english');
   return !el || el.checked;
@@ -15883,7 +16024,7 @@ async function loadVod(first) {
     window._vodEnglishRestored = true;
     try { if (localStorage.getItem('epg_vod_english') === '0') document.getElementById('vod-english').checked = false; } catch (e) {}
   }
-  if (first) vodPage = 1;
+  if (first) { vodPage = 1; vodCheckAvailability(); }
   clearTimeout(vodTimer);
   try {
     if (!vodCategoriesLoaded) {
@@ -15917,6 +16058,8 @@ function vodBadPoster(img) { img.style.visibility = 'hidden'; }
 function vodRelayUrl(id) { return window.location.origin + '/epg-web/api/play/vod?stream_id=' + encodeURIComponent(id); }
 function vodPlay(btn) {
   const id = btn.dataset.id, title = btn.dataset.title;
+  const why = vodBlockedNow();
+  if (why) { vodTell(why); return; }
   // With Player: VLC, an iPhone or iPad opens VLC straight from the tap (no check first; the relay explains if it must
   // refuse). With Player: Browser the film plays in Safari's own video player, which has a real AirPlay button.
   if (isAppleMobile() && playerPref() === 'vlc') { _vlcNavigate(vlcLaunchUrl(vodRelayUrl(id))); return; }
@@ -15926,6 +16069,8 @@ function vodPlay(btn) {
 function vodEpisodeUrl(sid, eid) { return window.location.origin + '/epg-web/api/play/vod?series_id=' + encodeURIComponent(sid) + '&episode_id=' + encodeURIComponent(eid); }
 function vodPlayEpisode(btn) {
   const sid = btn.dataset.sid, eid = btn.dataset.eid, title = btn.dataset.title;
+  const why = vodBlockedNow();
+  if (why) { vodTell(why); return; }
   if (isAppleMobile() && playerPref() === 'vlc') { _vlcNavigate(vlcLaunchUrl(vodEpisodeUrl(sid, eid))); return; }
   if (playerPref() === 'vlc') { openInVlc({series_id: sid, episode_id: eid, title: title}); return; }
   openBrowserPlayer({title: title, src: vodEpisodeUrl(sid, eid), live: false});
@@ -15946,11 +16091,12 @@ async function vodOpenSeries(btn) {
       sn.episodes.forEach(e => {
         const label = title + ' S' + String(sn.season).padStart(2, '0') + 'E' + String(e.num).padStart(2, '0') + (e.title ? ' ' + e.title : '');
         html += '<div style="display:flex;gap:8px;align-items:center;margin-top:4px;font-size:13px;">' +
-          '<button class="btn btn-primary btn-sm" data-sid="' + escQ(d.series.id) + '" data-eid="' + escQ(e.id) + '" data-title="' + escQ(label) + '" onclick="vodPlayEpisode(this)">▶</button>' +
+          '<button class="btn btn-primary btn-sm vod-play" data-sid="' + escQ(d.series.id) + '" data-eid="' + escQ(e.id) + '" data-title="' + escQ(label) + '" onclick="vodPlayEpisode(this)">▶</button>' +
           '<span>' + e.num + '. ' + esc(e.title) + '</span>' + (e.minutes ? '<span style="color:#64748b;">' + e.minutes + ' min</span>' : '') + '</div>';
       });
     });
     box.innerHTML = html;
+    vodShowAvailabilityOnButtons();
   } catch (e) { box.innerHTML = '<div style="color:#fca5a5;">Could not reach the dashboard.</div>'; }
 }
 function renderVodSeries(d) {
@@ -15980,8 +16126,9 @@ function renderVod(d) {
     const rating = m.rating && m.rating !== '0' ? '<span style="color:#fcd34d;font-size:11px;">★ ' + esc(m.rating) + '</span>' : '';
     return '<div style="font-size:12px;">' + poster + '<div style="margin-top:4px;"><b>' + esc(m.title) + '</b> ' + esc(m.year) + '</div>' +
       '<div>' + badge + ' ' + rating + ' <a href="' + escQ(m.imdb_search) + '" target="_blank" rel="noopener">IMDb</a></div>' +
-      '<div style="margin-top:4px;"><button class="btn btn-primary btn-sm" data-id="' + escQ(m.id) + '" data-title="' + escQ(m.title + (m.year ? ' (' + m.year + ')' : '')) + '" onclick="vodPlay(this)">▶ Play</button></div></div>';
+      '<div style="margin-top:4px;"><button class="btn btn-primary btn-sm vod-play" data-id="' + escQ(m.id) + '" data-title="' + escQ(m.title + (m.year ? ' (' + m.year + ')' : '')) + '" onclick="vodPlay(this)">▶ Play</button></div></div>';
   }).join('');
+  vodShowAvailabilityOnButtons();
   const pager = document.getElementById('vod-pager');
   pager.innerHTML = d.pages > 1
     ? '<button class="btn btn-ghost btn-sm" ' + (d.page <= 1 ? 'disabled' : '') + ' onclick="vodPage=' + (d.page - 1) + ';loadVod(false)">◀ Previous</button>' +
