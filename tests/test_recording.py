@@ -9541,3 +9541,11 @@ class VodPlayTests(unittest.TestCase):
         html = self.client.get("/epg-web").get_data(as_text=True)
         self.assertIn("function vodPlay(", html)
         self.assertIn('onclick="vodPlay(this)"', html)
+
+
+class VodAirPlayTests(unittest.TestCase):
+    def test_the_browser_player_allows_airplay_and_iphone_follows_the_player_setting(self):
+        html = server.app.test_client().get("/epg-web").get_data(as_text=True)
+        self.assertIn('x-webkit-airplay="allow"', html)
+        self.assertIn("if (isAppleMobile() && playerPref() === 'vlc')", html)
+        self.assertIn("Switch the Player button to VLC", html)
