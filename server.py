@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261224a"
+VERSION = "v20261224b"
 
 app = Flask(__name__)
 
@@ -4167,14 +4167,15 @@ def _vod_find(stream_id):
         return next((m for m in _vod_catalog['movies'] if m['id'] == wanted), None)
 
 
-def _eaglecast_vod_url(stream_id, extension='mp4'):
+def _eaglecast_vod_url(stream_id, extension='mp4', kind='movie'):
     """Eaglecast's address for one VOD film.  Internal only: it holds the login, so it never leaves the dashboard."""
     cfg = _load_eaglecast_test_config()
     if not all(cfg.get(key) for key in ('server_url', 'username', 'password')):
         return None
     from urllib.parse import quote
     ext = re.sub(r'[^A-Za-z0-9]', '', str(extension or 'mp4')) or 'mp4'
-    return (f"{cfg['server_url'].rstrip('/')}/movie/{quote(str(cfg['username']), safe='')}"
+    kind = 'series' if kind == 'series' else 'movie'
+    return (f"{cfg['server_url'].rstrip('/')}/{kind}/{quote(str(cfg['username']), safe='')}"
             f"/{quote(str(cfg['password']), safe='')}/{quote(str(stream_id), safe='')}.{ext}")
 
 
@@ -4201,10 +4202,17 @@ def api_play_vod():
     import urllib.request as _ureq
     import urllib.error as _uerr
     from flask import Response, stream_with_context
-    item = _vod_find(request.args.get('stream_id', ''))
-    if not item:
-        return jsonify({'error': 'That film is not in the VOD list.'}), 404
-    url = _eaglecast_vod_url(item['id'], item['ext'])
+    if request.args.get('series_id'):
+        item = _vod_find_episode(request.args.get('series_id', ''), request.args.get('episode_id', ''))
+        kind = 'series'
+        if not item:
+            return jsonify({'error': 'That episode is not in the VOD list.'}), 404
+    else:
+        item = _vod_find(request.args.get('stream_id', ''))
+        kind = 'movie'
+        if not item:
+            return jsonify({'error': 'That film is not in the VOD list.'}), 404
+    url = _eaglecast_vod_url(item['id'], item['ext'], kind)
     if not url:
         return jsonify({'error': 'Eaglecast is not set up on this dashboard.'}), 503
     blocked = _viewing_blocked_by_recording('eaglecast')
@@ -4252,6 +4260,205 @@ def api_play_vod():
     reply.headers.setdefault('Accept-Ranges', 'bytes')
     reply.headers['Cache-Control'] = 'no-store'
     return reply
+
+
+# ── VOD series (Eaglecast): the list of series, their episodes on demand, and episode Play through the same relay ──
+VOD_SERIES_FILE = 'vod_series.json'
+VOD_SERIES_INFO_SECONDS = 1800
+_vod_series_cat = {'at': 0.0, 'loading': False, 'categories': [], 'series': [], 'error': ''}
+_vod_series_lock = threading.Lock()
+_vod_series_info = {}
+
+
+def _vod_series_compact(item):
+    title, year = _vod_split_name(item.get('name'))
+    year = year or _clean_year(item.get('year', '') or item.get('releaseDate', ''))
+    try:
+        added = int(item.get('last_modified') or 0)
+    except (TypeError, ValueError):
+        added = 0
+    return {'id': str(item.get('series_id') or ''), 'name': str(item.get('name') or '')[:120], 'title': title, 'year': year,
+            'cat': str(item.get('category_id') or ''), 'icon': str(item.get('cover') or '')[:300],
+            'rating': str(item.get('rating') or '')[:6], 'added': added}
+
+
+def _vod_refresh_series():
+    eagle = _load_eaglecast_test_config()
+    if not all(eagle.get(k) for k in ('server_url', 'username', 'password')):
+        with _vod_series_lock:
+            _vod_series_cat.update(loading=False, error='Eaglecast is not set up.')
+        return
+    base, user, password = eagle['server_url'], eagle['username'], eagle['password']
+    categories = _xtream_list(base, user, password, 'get_series_categories', timeout=60)
+    series = _xtream_list(base, user, password, 'get_series', timeout=300)
+    with _vod_series_lock:
+        if series is None or categories is None:
+            _vod_series_cat.update(loading=False, error='Eaglecast did not answer.')
+            return
+        cats = [{'id': str(c.get('category_id')), 'name': str(c.get('category_name') or '')}
+                for c in categories if isinstance(c, dict) and not _VOD_ADULT_CATEGORY.search(str(c.get('category_name') or ''))]
+        allowed = {c['id'] for c in cats}
+        compact = [_vod_series_compact(m) for m in series if isinstance(m, dict) and str(m.get('category_id') or '') in allowed]
+        counts = {}
+        for row in compact:
+            counts[row['cat']] = counts.get(row['cat'], 0) + 1
+        for c in cats:
+            c['count'] = counts.get(c['id'], 0)
+        _vod_series_cat.update(at=time.time(), loading=False, error='', categories=[c for c in cats if c['count']], series=compact)
+        snapshot = {'at': _vod_series_cat['at'], 'categories': _vod_series_cat['categories'], 'series': compact}
+    try:
+        with open(os.path.join(BASE_DIR, VOD_SERIES_FILE), 'w', encoding='utf-8') as handle:
+            json.dump(snapshot, handle)
+    except OSError as exc:
+        print(f'[vod] could not save the series list: {exc}')
+
+
+def _vod_ensure_series():
+    """Start (never wait for) a refresh of the series list when missing or older than 12 hours.  True while loading."""
+    with _vod_series_lock:
+        if not _vod_series_cat['series']:
+            try:
+                with open(os.path.join(BASE_DIR, VOD_SERIES_FILE), encoding='utf-8') as handle:
+                    saved = json.load(handle)
+                if isinstance(saved, dict) and saved.get('series'):
+                    _vod_series_cat.update(at=float(saved.get('at') or 0), categories=saved.get('categories') or [],
+                                           series=saved['series'])
+            except (OSError, ValueError):
+                pass
+        stale = time.time() - _vod_series_cat['at'] > VOD_CATALOG_MAX_AGE_SECONDS
+        if stale and not _vod_series_cat['loading']:
+            _vod_series_cat['loading'] = True
+            _vod_series_cat['error'] = ''
+            threading.Thread(target=_vod_refresh_series, daemon=True, name='vod-series').start()
+        return _vod_series_cat['loading'] and not _vod_series_cat['series']
+
+
+def _vod_series_row(series_id):
+    wanted = str(series_id or '')
+    if not wanted:
+        return None
+    _vod_ensure_series()
+    with _vod_series_lock:
+        return next((m for m in _vod_series_cat['series'] if m['id'] == wanted), None)
+
+
+def _vod_series_episodes(series_id):
+    """Episodes of one catalogued series, grouped by season: [{season, episodes: [{id, num, title, ext, minutes}]}];
+    None when the series is unknown or Eaglecast does not answer.  Cached for 30 minutes."""
+    row = _vod_series_row(series_id)
+    if not row:
+        return None
+    cached = _vod_series_info.get(row['id'])
+    if cached and time.time() - cached[0] < VOD_SERIES_INFO_SECONDS:
+        return cached[1]
+    eagle = _load_eaglecast_test_config()
+    if not all(eagle.get(k) for k in ('server_url', 'username', 'password')):
+        return None
+    from urllib import request as urlreq
+    from urllib.parse import urlencode
+    try:
+        url = (f"{eagle['server_url'].rstrip('/')}/player_api.php?"
+               + urlencode({'username': eagle['username'], 'password': eagle['password'],
+                            'action': 'get_series_info', 'series_id': row['id']}))
+        with urlreq.urlopen(urlreq.Request(url, headers={'User-Agent': 'EPG-Manager'}), timeout=40) as reply:
+            data = json.loads(reply.read().decode('utf-8'))
+    except Exception:
+        return None
+    raw = data.get('episodes') if isinstance(data, dict) else None
+    if isinstance(raw, list):                       # some panels give a list of seasons
+        raw = {str(i + 1): v for i, v in enumerate(raw)}
+    if not isinstance(raw, dict):
+        return None
+    seasons = []
+    for key in sorted(raw, key=lambda k: (int(k) if str(k).isdigit() else 9999, str(k))):
+        eps = []
+        for e in raw[key] or []:
+            if not isinstance(e, dict) or not e.get('id'):
+                continue
+            info = e.get('info') if isinstance(e.get('info'), dict) else {}
+            try:
+                minutes = int(round(float(info.get('duration_secs') or 0) / 60))
+            except (TypeError, ValueError):
+                minutes = 0
+            try:
+                num = int(e.get('episode_num') or 0)
+            except (TypeError, ValueError):
+                num = 0
+            eps.append({'id': str(e['id']), 'num': num, 'title': str(e.get('title') or '')[:140],
+                        'ext': re.sub(r'[^A-Za-z0-9]', '', str(e.get('container_extension') or 'mp4')) or 'mp4',
+                        'minutes': minutes})
+        eps.sort(key=lambda e: e['num'])
+        if eps:
+            seasons.append({'season': int(key) if str(key).isdigit() else 0, 'episodes': eps})
+    _vod_series_info[row['id']] = (time.time(), seasons)
+    return seasons
+
+
+def _vod_find_episode(series_id, episode_id):
+    """The episode (id, ext) of a catalogued series, or None.  Only episodes Eaglecast lists for that series can be relayed."""
+    wanted = str(episode_id or '')
+    for season in _vod_series_episodes(series_id) or []:
+        for e in season['episodes']:
+            if e['id'] == wanted:
+                return e
+    return None
+
+
+@app.route('/epg-web/api/vod/series-categories')
+def api_vod_series_categories():
+    loading = _vod_ensure_series()
+    with _vod_series_lock:
+        return jsonify({'loading': loading, 'error': _vod_series_cat['error'], 'categories': list(_vod_series_cat['categories']),
+                        'total': len(_vod_series_cat['series'])})
+
+
+@app.route('/epg-web/api/vod/series')
+def api_vod_series():
+    """A page of Eaglecast's VOD series: ``?category=&q=&page=1&hide_plex=1``.  Each carries ``in_plex`` (a show folder of
+    that name is in Plex).  Read-only."""
+    loading = _vod_ensure_series()
+    category = request.args.get('category', '').strip()
+    query = request.args.get('q', '').strip().lower()
+    hide_plex = request.args.get('hide_plex') == '1'
+    try:
+        page = max(1, int(request.args.get('page', '1')))
+    except ValueError:
+        page = 1
+    with _vod_series_lock:
+        rows = _vod_series_cat['series']
+        error = _vod_series_cat['error']
+    shows = _plex_wanted_title_index().get('shows', set())
+
+    def in_plex(item):
+        key = _norm_plex_show(item['title'])
+        return bool(key and key in shows)
+
+    rows = [m for m in rows if (not category or m['cat'] == category) and (not query or query in m['title'].lower())]
+    if query:
+        rows.sort(key=lambda m: (not m['title'].lower().startswith(query), -m['added']))
+    else:
+        rows.sort(key=lambda m: -m['added'])
+    if hide_plex:
+        rows = [m for m in rows if not in_plex(m)]
+    total = len(rows)
+    pages = max(1, -(-total // VOD_PAGE_SIZE))
+    page = min(page, pages)
+    chunk = rows[(page - 1) * VOD_PAGE_SIZE: page * VOD_PAGE_SIZE]
+    out = [dict(m, in_plex=in_plex(m), imdb_search='https://www.imdb.com/find/?q=' + quote_plus(m['title'] + (' ' + m['year'] if m['year'] else '')))
+           for m in chunk]
+    return jsonify({'loading': loading, 'error': error, 'total': total, 'page': page, 'pages': pages, 'series': out})
+
+
+@app.route('/epg-web/api/vod/series/<series_id>')
+def api_vod_series_episodes(series_id):
+    """The seasons and episodes of one series (asks Eaglecast, which opens no stream).  Read-only."""
+    row = _vod_series_row(series_id)
+    if not row:
+        return jsonify({'error': 'That series is not in the VOD list.'}), 404
+    seasons = _vod_series_episodes(series_id)
+    if seasons is None:
+        return jsonify({'error': 'Eaglecast did not give the episodes.'}), 502
+    return jsonify({'series': {'id': row['id'], 'title': row['title'], 'year': row['year']}, 'seasons': seasons})
 
 
 VOD_SUMMARY_CACHE_SECONDS = 600
@@ -12019,7 +12226,17 @@ def api_play_playlist():
     eaglecast_id = request.args.get("eaglecast_id", "")
     vod_id = request.args.get("vod_id", "")
     title = re.sub(r'[\r\n]+', ' ', request.args.get("title", "") or channel_id or plex_title).strip()[:100]
-    if vod_id:
+    series_id = request.args.get("series_id", "")
+    if series_id:
+        episode_id = request.args.get("episode_id", "")
+        if not _vod_find_episode(series_id, episode_id):
+            return jsonify({"error": "That episode is not in the VOD list."}), 404
+        problem = _vod_play_problem()
+        if problem:
+            return jsonify({"error": problem}), 400
+        url = (request.host_url.rstrip('/') + '/epg-web/api/play/vod?series_id=' + quote(str(series_id))
+               + '&episode_id=' + quote(str(episode_id)))
+    elif vod_id:
         if not _vod_find(vod_id):
             return jsonify({"error": "That film is not in the VOD list."}), 404
         problem = _vod_play_problem()
@@ -15305,16 +15522,19 @@ tr:hover td{background:#141414;}
   <div class="card" style="margin-bottom:12px;">
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
       <h2 style="margin:0;">🎞 Video on demand</h2>
-      <span style="font-size:12px;color:#64748b;">Eaglecast's movie library. Play opens the film in your player; nothing is recorded or downloaded from here.</span>
+      <span style="font-size:12px;color:#64748b;">Eaglecast's library. Play opens the film or episode in your player; nothing is recorded or downloaded from here.</span>
+      <span style="margin-left:auto;"><button id="vod-mode-films" class="btn btn-primary btn-sm" onclick="vodSetMode('films')">Films</button>
+        <button id="vod-mode-series" class="btn btn-ghost btn-sm" onclick="vodSetMode('series')">Series</button></span>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px;">
       <input id="vod-q" type="text" placeholder="Search titles…" style="min-width:240px;" onkeydown="if(event.key==='Enter'){vodPage=1;loadVod(false);}">
       <select id="vod-cat" onchange="vodPage=1;loadVod(false)" style="max-width:320px;"><option value="">All categories</option></select>
-      <label style="font-size:13px;"><input type="checkbox" id="vod-hide-plex" onchange="vodPage=1;loadVod(false)"> Hide films I already have</label>
+      <label style="font-size:13px;"><input type="checkbox" id="vod-hide-plex" onchange="vodPage=1;loadVod(false)"> <span id="vod-hide-label">Hide films I already have</span></label>
       <button class="btn btn-primary btn-sm" onclick="vodPage=1;loadVod(false)">Search</button>
     </div>
     <div id="vod-status" style="font-size:12px;color:#94a3b8;margin-top:8px;"></div>
   </div>
+  <div id="vod-episodes" style="display:none;" class="card"></div>
   <div id="vod-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;"></div>
   <div id="vod-pager" style="display:flex;gap:8px;align-items:center;justify-content:center;margin:14px 0;"></div>
 </div>
@@ -15582,6 +15802,19 @@ function refreshCurrentTab() { loadTabContent(_currentTab); }
 var vodPage = 1;
 var vodCategoriesLoaded = false;
 var vodTimer = null;
+var vodMode = 'films';
+function vodSetMode(mode) {
+  if (vodMode === mode) return;
+  vodMode = mode; vodPage = 1; vodCategoriesLoaded = false;
+  document.getElementById('vod-mode-films').className = 'btn btn-sm ' + (mode === 'films' ? 'btn-primary' : 'btn-ghost');
+  document.getElementById('vod-mode-series').className = 'btn btn-sm ' + (mode === 'series' ? 'btn-primary' : 'btn-ghost');
+  document.getElementById('vod-hide-label').textContent = mode === 'films' ? 'Hide films I already have' : 'Hide series I already have';
+  document.getElementById('vod-episodes').style.display = 'none';
+  const sel = document.getElementById('vod-cat');
+  while (sel.options.length > 1) sel.remove(1);
+  sel.value = '';
+  loadVod(false);
+}
 async function loadVod(first) {
   const status = document.getElementById('vod-status');
   if (!status) return;
@@ -15589,7 +15822,7 @@ async function loadVod(first) {
   clearTimeout(vodTimer);
   try {
     if (!vodCategoriesLoaded) {
-      const c = await (await fetch('/epg-web/api/vod/categories')).json();
+      const c = await (await fetch(vodMode === 'films' ? '/epg-web/api/vod/categories' : '/epg-web/api/vod/series-categories')).json();
       if (c.categories && c.categories.length) {
         const sel = document.getElementById('vod-cat');
         c.categories.slice().sort((a, b) => a.name.localeCompare(b.name)).forEach(cat => {
@@ -15603,15 +15836,15 @@ async function loadVod(first) {
     const params = new URLSearchParams({
       q: document.getElementById('vod-q').value.trim(), category: document.getElementById('vod-cat').value,
       page: String(vodPage), hide_plex: document.getElementById('vod-hide-plex').checked ? '1' : '0'});
-    const d = await (await fetch('/epg-web/api/vod/movies?' + params.toString())).json();
+    const d = await (await fetch((vodMode === 'films' ? '/epg-web/api/vod/movies?' : '/epg-web/api/vod/series?') + params.toString())).json();
     if (d.loading) {
-      status.textContent = 'Loading the movie list from Eaglecast (about a minute the first time)…';
+      status.textContent = 'Loading the ' + (vodMode === 'films' ? 'movie' : 'series') + ' list from Eaglecast (about a minute the first time)…';
       vodTimer = setTimeout(() => loadVod(false), 5000);
       return;
     }
     if (d.error && !d.total) { status.textContent = d.error; document.getElementById('vod-grid').innerHTML = ''; return; }
-    status.textContent = d.total + ' film(s)' + (d.pages > 1 ? ', page ' + d.page + ' of ' + d.pages : '');
-    renderVod(d);
+    status.textContent = d.total + (vodMode === 'films' ? ' film(s)' : ' series') + (d.pages > 1 ? ', page ' + d.page + ' of ' + d.pages : '');
+    if (vodMode === 'films') renderVod(d); else renderVodSeries(d);
   } catch (e) { status.textContent = 'Could not reach the dashboard.'; }
 }
 function vodBadPoster(img) { img.style.visibility = 'hidden'; }
@@ -15623,6 +15856,54 @@ function vodPlay(btn) {
   if (isAppleMobile() && playerPref() === 'vlc') { _vlcNavigate(vlcLaunchUrl(vodRelayUrl(id))); return; }
   if (playerPref() === 'vlc') { openInVlc({vod_id: id, title: title}); return; }
   openBrowserPlayer({title: title, src: vodRelayUrl(id), live: false});
+}
+function vodEpisodeUrl(sid, eid) { return window.location.origin + '/epg-web/api/play/vod?series_id=' + encodeURIComponent(sid) + '&episode_id=' + encodeURIComponent(eid); }
+function vodPlayEpisode(btn) {
+  const sid = btn.dataset.sid, eid = btn.dataset.eid, title = btn.dataset.title;
+  if (isAppleMobile() && playerPref() === 'vlc') { _vlcNavigate(vlcLaunchUrl(vodEpisodeUrl(sid, eid))); return; }
+  if (playerPref() === 'vlc') { openInVlc({series_id: sid, episode_id: eid, title: title}); return; }
+  openBrowserPlayer({title: title, src: vodEpisodeUrl(sid, eid), live: false});
+}
+async function vodOpenSeries(btn) {
+  const box = document.getElementById('vod-episodes');
+  const title = btn.dataset.title;
+  box.style.display = '';
+  box.innerHTML = '<div style="color:#94a3b8;">Loading the episodes of ' + esc(title) + '…</div>';
+  window.scrollTo(0, 0);
+  try {
+    const d = await (await fetch('/epg-web/api/vod/series/' + encodeURIComponent(btn.dataset.id))).json();
+    if (!d.seasons) { box.innerHTML = '<div style="color:#fca5a5;">' + esc(d.error || 'Could not load the episodes.') + '</div>'; return; }
+    let html = '<div style="display:flex;align-items:center;gap:10px;"><h3 style="margin:0;">' + esc(title) + '</h3>' +
+      '<button class="btn btn-ghost btn-sm" style="margin-left:auto;" onclick="document.getElementById(' + "'vod-episodes'" + ').style.display=' + "'none'" + '">✕ Close</button></div>';
+    d.seasons.forEach(sn => {
+      html += '<div style="margin-top:10px;font-weight:600;">Season ' + sn.season + ' (' + sn.episodes.length + ' episodes)</div>';
+      sn.episodes.forEach(e => {
+        const label = title + ' S' + String(sn.season).padStart(2, '0') + 'E' + String(e.num).padStart(2, '0') + (e.title ? ' ' + e.title : '');
+        html += '<div style="display:flex;gap:8px;align-items:center;margin-top:4px;font-size:13px;">' +
+          '<button class="btn btn-primary btn-sm" data-sid="' + escQ(d.series.id) + '" data-eid="' + escQ(e.id) + '" data-title="' + escQ(label) + '" onclick="vodPlayEpisode(this)">▶</button>' +
+          '<span>' + e.num + '. ' + esc(e.title) + '</span>' + (e.minutes ? '<span style="color:#64748b;">' + e.minutes + ' min</span>' : '') + '</div>';
+      });
+    });
+    box.innerHTML = html;
+  } catch (e) { box.innerHTML = '<div style="color:#fca5a5;">Could not reach the dashboard.</div>'; }
+}
+function renderVodSeries(d) {
+  const grid = document.getElementById('vod-grid');
+  grid.innerHTML = d.series.map(m => {
+    const poster = m.icon ? '<img src="' + escQ(m.icon) + '" loading="lazy" referrerpolicy="no-referrer" style="width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:6px;background:#1e293b;" onerror="vodBadPoster(this)">'
+      : '<div style="width:100%;aspect-ratio:2/3;background:#1e293b;border-radius:6px;"></div>';
+    const badge = m.in_plex ? '<span style="color:#86efac;font-size:11px;">In Plex</span>' : '';
+    const rating = m.rating && m.rating !== '0' ? '<span style="color:#fcd34d;font-size:11px;">★ ' + esc(m.rating) + '</span>' : '';
+    return '<div style="font-size:12px;">' + poster + '<div style="margin-top:4px;"><b>' + esc(m.title) + '</b> ' + esc(m.year) + '</div>' +
+      '<div>' + badge + ' ' + rating + ' <a href="' + escQ(m.imdb_search) + '" target="_blank" rel="noopener">IMDb</a></div>' +
+      '<div style="margin-top:4px;"><button class="btn btn-primary btn-sm" data-id="' + escQ(m.id) + '" data-title="' + escQ(m.title) + '" onclick="vodOpenSeries(this)">Episodes</button></div></div>';
+  }).join('');
+  const pager = document.getElementById('vod-pager');
+  pager.innerHTML = d.pages > 1
+    ? '<button class="btn btn-ghost btn-sm" ' + (d.page <= 1 ? 'disabled' : '') + ' onclick="vodPage=' + (d.page - 1) + ';loadVod(false)">◀ Previous</button>' +
+      '<span style="font-size:12px;color:#94a3b8;">Page ' + d.page + ' of ' + d.pages + '</span>' +
+      '<button class="btn btn-ghost btn-sm" ' + (d.page >= d.pages ? 'disabled' : '') + ' onclick="vodPage=' + (d.page + 1) + ';loadVod(false)">Next ▶</button>' : '';
+  window.scrollTo(0, 0);
 }
 function renderVod(d) {
   const grid = document.getElementById('vod-grid');
