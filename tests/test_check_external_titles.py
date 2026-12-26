@@ -80,5 +80,17 @@ class Delete(unittest.TestCase):
         self.assertEqual(len(notes), 1)
 
 
+class ChooseFolder(unittest.TestCase):
+    def test_returns_the_chosen_folder_without_the_trailing_slash(self):
+        class Done: returncode, stdout = 0, '/Volumes/Drive/Films/\n'
+        self.assertEqual(ext.choose_folder(run=lambda *a, **k: Done()), '/Volumes/Drive/Films')
+
+    def test_cancel_or_failure_gives_nothing(self):
+        class Cancelled: returncode, stdout = 1, ''
+        self.assertEqual(ext.choose_folder(run=lambda *a, **k: Cancelled()), '')
+        def boom(*a, **k): raise OSError('no osascript')
+        self.assertEqual(ext.choose_folder(run=boom), '')
+
+
 if __name__ == '__main__':
     unittest.main()
