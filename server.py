@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261224i"
+VERSION = "v20261226a"
 
 app = Flask(__name__)
 
@@ -745,6 +745,32 @@ def _metadata_title_matches(requested_title, returned_title):
     safer than attaching the wrong poster, cast, plot, or Plex folder name.
     """
     return bool(fold_title(requested_title)) and fold_title(requested_title) == fold_title(returned_title)
+
+
+_ROMAN_NUMBERS = {2: 'II', 3: 'III', 4: 'IV', 5: 'V', 6: 'VI', 7: 'VII', 8: 'VIII', 9: 'IX', 10: 'X'}
+
+
+def _numeral_title_variants(title):
+    """The title first, then the same title with its last word's number written the other way.
+
+    "Mission Impossible 2" also gives "Mission Impossible II" and the other way round, because the
+    guide, IMDb and the provider do not agree on which form a sequel uses.
+    """
+    title = str(title or '').strip()
+    words = title.split()
+    if len(words) < 2:
+        return [title]
+    last = words[-1]
+    other = ''
+    if last.isdigit() and int(last) in _ROMAN_NUMBERS:
+        other = _ROMAN_NUMBERS[int(last)]
+    else:
+        for number, roman in _ROMAN_NUMBERS.items():
+            if last.upper() == roman:
+                other = str(number)
+    if not other:
+        return [title]
+    return [title, ' '.join(words[:-1] + [other])]
 
 
 def _metadata_runtime_minutes(value):
@@ -10508,8 +10534,10 @@ def api_wanted_movie_matches():
     if with_year and with_year.group(1).strip():
         query, year_hint = with_year.group(1).strip(), with_year.group(2)
 
+    variants = _numeral_title_variants(query)        # "Mission Impossible 2" is also searched as "... II"
+
     def order_matches(rows):
-        rows.sort(key=lambda row: (not _metadata_title_matches(query, row['title']),
+        rows.sort(key=lambda row: (not any(_metadata_title_matches(v, row['title']) for v in variants),
                                    bool(year_hint) and str(row.get('year', ''))[:4] != year_hint))
         return rows
     cfg = load_config()
@@ -10519,13 +10547,16 @@ def api_wanted_movie_matches():
 
     def from_tmdb(reason):
         # OMDb has nothing (or is limited, or down): ask TMDb, which has its own generous limits.
+        tmdb = []
         try:
-            tmdb = _tmdb_wanted_matches(query, item_type, cfg, year_hint)
-            if not tmdb and year_hint:            # nothing for that exact year: show the title's other years
-                tmdb = _tmdb_wanted_matches(query, item_type, cfg)
+            for variant in variants:
+                rows = _tmdb_wanted_matches(variant, item_type, cfg, year_hint)
+                if not rows and year_hint:        # nothing for that exact year: show the title's other years
+                    rows = _tmdb_wanted_matches(variant, item_type, cfg)
+                seen_ids = {m.get('imdb_id') for m in tmdb if m.get('imdb_id')}
+                tmdb += [m for m in rows if not (m.get('imdb_id') and m['imdb_id'] in seen_ids)]
         except Exception as exc:
             print(f'[wanted TMDb] {exc}')
-            tmdb = []
         if tmdb:
             order_matches(tmdb)
             return jsonify({'matches': tmdb, 'type': item_type, 'source': 'tmdb'})
@@ -10534,15 +10565,25 @@ def api_wanted_movie_matches():
         found = from_tmdb('no OMDb key')
         return found or jsonify({'matches': [], 'message': f'No {item_type} matches found.'})
     try:
-        with urlreq.urlopen(
-            f'http://www.omdbapi.com/?s={quote(query)}&type={item_type}&apikey={omdb_key}',
-            timeout=8,
-        ) as response:
-            search = json.loads(response.read())
-        _log_omdb_error(search)
-        if search.get('Response') != 'True':
+        hits_by_variant, search = [], {}
+        for variant in variants:
+            with urlreq.urlopen(
+                f'http://www.omdbapi.com/?s={quote(variant)}&type={item_type}&apikey={omdb_key}',
+                timeout=8,
+            ) as response:
+                search = json.loads(response.read())
+            _log_omdb_error(search)
+            hits_by_variant.append(search.get('Search', []) if search.get('Response') == 'True' else [])
+        if not any(hits_by_variant):
             found = from_tmdb(search.get('Error', ''))
             return found or jsonify({'matches': [], 'message': search.get('Error', f'No {item_type} matches found.')})
+        merged_hits, seen_hits = [], set()
+        for position in range(max(len(h) for h in hits_by_variant)):   # take turns, so every spelling gets a place
+            for hits in hits_by_variant:
+                if position < len(hits) and hits[position].get('imdbID') not in seen_hits:
+                    seen_hits.add(hits[position].get('imdbID'))
+                    merged_hits.append(hits[position])
+        search = {'Search': merged_hits}
 
         # OMDb search cards have only a title/year/poster.  Fetch the selected
         # set's details so the chooser has enough context to make a safe pick.

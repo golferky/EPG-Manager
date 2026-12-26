@@ -3386,6 +3386,33 @@ class WantedChoicesFallbackTests(unittest.TestCase):
         data = self._get("q=Tommy&type=movie", {}, self.TOMMY, self.DETAILS, cfg={"tmdb_key": "t"}).get_json()
         self.assertEqual(data["source"], "tmdb")
 
+    def test_a_sequel_number_is_also_searched_the_other_way(self):
+        import io
+        searched = []
+
+        def fake(url, timeout=0):
+            url = url if isinstance(url, str) else url.full_url
+            if "?s=" in url:
+                searched.append(url)
+                if "Impossible+II" in url or "Impossible%20II" in url:
+                    return io.BytesIO(json.dumps({"Response": "True", "Search": [
+                        {"Title": "Mission: Impossible II", "Year": "2000", "imdbID": "tt0120755"}]}).encode())
+                return io.BytesIO(json.dumps({"Response": "False", "Error": "Movie not found!"}).encode())
+            return io.BytesIO(json.dumps({"Response": "True", "Title": "Mission: Impossible II", "Year": "2000",
+                                          "imdbID": "tt0120755"}).encode())
+        with mock.patch.object(server, "load_config", return_value={"omdb_key": "o"}), \
+             mock.patch("urllib.request.urlopen", side_effect=fake):
+            data = server.app.test_client().get("/epg-web/api/wanted/movie-matches?q=Mission+Impossible+2&type=movie").get_json()
+        self.assertEqual(len(searched), 2)
+        self.assertEqual([m["imdb_id"] for m in data["matches"]], ["tt0120755"])
+
+    def test_numeral_variants(self):
+        v = server._numeral_title_variants
+        self.assertEqual(v("Mission Impossible 2"), ["Mission Impossible 2", "Mission Impossible II"])
+        self.assertEqual(v("Rocky III"), ["Rocky III", "Rocky 3"])
+        self.assertEqual(v("Crash"), ["Crash"])
+        self.assertEqual(v("Ocean's 11"), ["Ocean's 11"])
+
     def test_a_year_in_the_title_is_not_searched_for_and_that_year_comes_first(self):
         import io
         seen = []
