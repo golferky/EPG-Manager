@@ -70,6 +70,33 @@ class WithRealFiles(unittest.TestCase):
         self.assertEqual((moved, wanted, added), (1, 0, []))
         self.assertTrue(os.path.isdir(os.path.join(self.folder, 'Plex has it')))
 
+    def test_name_without_a_year_is_looked_up_for_wanted(self):
+        rows = [{'name': 'No Year - INCOMPLETE - 2026-12-01_2000.mp4', 'title': 'No Year', 'year': '', 'date': 'x', 'size': 1,
+                 'minutes': 1, 'verdict': 'short', 'text': '', 'in_plex': False, 'repaired_file': ''},
+                {'name': 'Unsure - INCOMPLETE - 2026-12-01_2000.mp4', 'title': 'Unsure', 'year': '', 'date': 'x', 'size': 1,
+                 'minutes': 1, 'verdict': 'hopeless', 'text': '', 'in_plex': False, 'repaired_file': ''}]
+        for r in rows:
+            open(os.path.join(self.folder, r['name']), 'wb').close()
+        added = []
+        moved, wanted, problems = tri.apply_plan(rows, self.folder, 'http://x', add=lambda s, r: added.append(r) or '',
+                                                 year_of=lambda title: '1999' if title == 'No Year' else '')
+        self.assertEqual((moved, wanted), (2, 1))
+        self.assertEqual(added, [{'title': 'No Year', 'year': '1999', 'imdb_id': ''}])
+        self.assertEqual(len(problems), 1)
+        self.assertIn('Unsure', problems[0])
+
+    def test_wanted_from_folders_uses_moved_files_and_moves_nothing(self):
+        for sub, name in (('Short - re-record', 'Short One - INCOMPLETE - 2026-12-01_2000.mp4'),
+                          ('Hopeless', 'Bad One - INCOMPLETE - 2026-12-02_2000.mp4'),
+                          ('Plex has it', 'Covered - INCOMPLETE - 2026-12-03_2000.mp4')):
+            os.makedirs(os.path.join(self.folder, sub), exist_ok=True)
+            open(os.path.join(self.folder, sub, name), 'wb').close()
+        added = []
+        count, problems = tri.wanted_from_folders(self.folder, '', 'http://x', add=lambda s, r: added.append(r['title']) or '',
+                                                  year_of=lambda title: '2000')
+        self.assertEqual((count, problems, sorted(added)), (2, [], ['Bad One', 'Short One']))
+        self.assertTrue(os.path.exists(os.path.join(self.folder, 'Plex has it', 'Covered - INCOMPLETE - 2026-12-03_2000.mp4')))
+
     def test_repair_copy_never_touches_the_original(self):
         path = self.make('Fixme (2004) - INCOMPLETE - 2026-12-01_2000.mp4')
         before = os.path.getsize(path)

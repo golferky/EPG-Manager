@@ -166,6 +166,16 @@ def lookup_runtime(server, title, year):
     return int(found[2]) if found and found[2] else 0
 
 
+def lookup_year(server, title):
+    """The film's year from the dashboard's IMDb/OMDb search, or '' when it is not certain (several years, or none)."""
+    try:
+        import filler
+        found = filler.lookup_film({'server_url': server}, title)
+    except Exception:
+        return ''
+    return str(found[1]) if found and found[1] else ''
+
+
 def triage(folder, movies_dir, tv_dir, server, ffprobe='ffprobe', ffmpeg='ffmpeg', repair=False,
            cache=None, workers=2, lookup=lookup_runtime):
     cache = cache if cache is not None else {}
@@ -224,12 +234,13 @@ def unique_path(folder, name):
     return os.path.join(folder, f'{stem} ({number}){ext}')
 
 
-def apply_plan(rows, folder, server, add=None):
+def apply_plan(rows, folder, server, add=None, year_of=None):
     """Move each file into its group folder and put films that are not in Plex on Wanted.
 
     Nothing is deleted or overwritten.  Returns (moved, wanted, problems).
     """
     add = add or scan.add_to_wanted
+    year_of = year_of or (lambda title: lookup_year(server, title))
     moved = wanted = 0
     problems = []
     seen = set()
@@ -242,15 +253,50 @@ def apply_plan(rows, folder, server, add=None):
         except (OSError, shutil.Error) as exc:
             problems.append(f"{row['name']}: not moved ({exc})")
             continue
-        key = (row['title'].lower(), row['year'])
-        if row['verdict'] in ('short', 'hopeless', 'check') and not row['in_plex'] and row['year'] and key not in seen:
-            seen.add(key)
-            reason = add(server, {'title': row['title'], 'year': row['year'], 'imdb_id': ''})
-            if reason:
-                problems.append(f"{row['title']} ({row['year']}): not added to Wanted ({reason})")
-            else:
-                wanted += 1
+        if row['verdict'] in ('short', 'hopeless', 'check') and not row['in_plex']:
+            added, problem = want_film(row['title'], row['year'], seen, server, add, year_of)
+            wanted += added
+            if problem:
+                problems.append(problem)
     return moved, wanted, problems
+
+
+def want_film(title, year, seen, server, add, year_of):
+    """Put one film on Wanted.  Returns (1 or 0 added, a problem text or '').  A name with no year is looked up first."""
+    year = year or year_of(title)
+    if not year:
+        return 0, f'{title}: not added to Wanted (its year is not certain; add it by hand with its year)'
+    key = (title.lower(), year)
+    if key in seen:
+        return 0, ''
+    seen.add(key)
+    reason = add(server, {'title': title, 'year': year, 'imdb_id': ''})
+    if reason:
+        return 0, f'{title} ({year}): not added to Wanted ({reason})'
+    return 1, ''
+
+
+def wanted_from_folders(folder, movies_dir, server, add=None, year_of=None):
+    """Put the films in the Short and Hopeless folders (and Check by eye) that Plex has no folder for on Wanted.
+
+    For files that --apply already moved.  Moves and deletes nothing.  Returns (added, problems).
+    """
+    add = add or scan.add_to_wanted
+    year_of = year_of or (lambda title: lookup_year(server, title))
+    added, problems, seen = 0, [], set()
+    for verdict in ('short', 'hopeless', 'check'):
+        sub = os.path.join(folder, FOLDERS[verdict])
+        if not os.path.isdir(sub):
+            continue
+        for name in review.incomplete_files(sub):
+            title, year, _date = review.parse_name(name)
+            if movies_dir and review.folders_for(movies_dir, title, year):
+                continue
+            count, problem = want_film(title, year, seen, server, add, year_of)
+            added += count
+            if problem:
+                problems.append(problem)
+    return added, problems
 
 
 def format_report(rows):
@@ -276,6 +322,8 @@ def main(argv=None):
     parser.add_argument('--folder', help='Incomplete Recordings folder (default: next to the Movies folder)')
     parser.add_argument('--repair', action='store_true', help='try a stream-copy rewrite of files with decode errors')
     parser.add_argument('--apply', action='store_true', help='move the files into group folders and add films to Wanted')
+    parser.add_argument('--wanted-only', action='store_true',
+                        help='move nothing: put the films in the Short, Hopeless and Check by eye folders on Wanted')
     args = parser.parse_args(argv)
     movies_dir, server = base.load_defaults(args.config)
     tv_dir, _server = base.load_defaults(args.config, tv=True)
@@ -284,6 +332,12 @@ def main(argv=None):
     if not folder or not os.path.isdir(folder):
         print(f'Cannot open the Incomplete Recordings folder ({folder or "not set"}). Is the Plex share mounted?')
         return 1
+    if args.wanted_only:
+        added, problems = wanted_from_folders(folder, movies_dir if movies_dir and os.path.isdir(movies_dir) else '', server)
+        print(f'Added {added} film(s) to Wanted.  Nothing was moved or deleted.')
+        for problem in problems:
+            print(f'  Problem: {problem}')
+        return 0
     ffprobe = base.load_config_value(args.config, 'ffprobe') or 'ffprobe'
     ffmpeg = base.load_config_value(args.config, 'ffmpeg') or 'ffmpeg'
     cache_path = os.path.join(os.path.dirname(os.path.expanduser(args.config)) or '.', 'triage_incomplete_cache.json')
