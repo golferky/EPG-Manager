@@ -19,6 +19,12 @@ class GuessTitle(unittest.TestCase):
         self.assertEqual(g('Galaxy Quest - INCOMPLETE - 2026-12-01_2000.ts'), ('Galaxy Quest', ''))
         self.assertEqual(g('Mission Impossible 2 [2000].mkv'), ('Mission Impossible 2', '2000'))
 
+    def test_underscore_date_tail_is_removed(self):
+        g = ext.guess_title
+        self.assertEqual(g('10_Cloverfield_Lane_20260118_230500.ts'), ('10 Cloverfield Lane', ''))
+        self.assertEqual(g('Terminator_2__Judgment_Day_20260110_200000.ts'), ('Terminator 2 Judgment Day', ''))
+        self.assertEqual(g('The_Angry_Birds_Movie_20260109_174500.ts'), ('The Angry Birds Movie', ''))
+
 
 class Classify(unittest.TestCase):
     def test_groups(self):
