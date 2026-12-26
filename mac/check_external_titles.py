@@ -30,6 +30,7 @@ file and a typed DELETE, and every deletion is written to external_titles_delete
 Results are remembered in external_titles_cache.json there, so a second run only decodes new files.
 """
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -110,16 +111,50 @@ def classify(info):
     return 'short', f"{minutes:.0f} min, the film's running time is unknown" + better
 
 
-def identify(server, title, year):
-    """(clean title, year, running minutes) from the dashboard's search, or None when it is not certain."""
+def _matches(server, title):
+    """The dashboard search's answers for a title: a list of {title, year, runtime}."""
+    import filler
+    import urllib.parse
+    import urllib.request
+    url = server.rstrip('/') + '/epg-web/api/wanted/movie-matches?type=movie&q=' + urllib.parse.quote(title)
+    try:
+        request = urllib.request.Request(url, headers={'User-Agent': 'epg-manager-external-check'})
+        with urllib.request.urlopen(request, timeout=30) as reply:
+            return json.loads(reply.read().decode('utf-8')).get('matches') or []
+    except Exception:
+        return []
+
+
+def identify(server, title, year, minutes=0):
+    """(clean title, year, running minutes) from the dashboard's search, or None when it is not certain.
+
+    A title listed with several years (Terminator 2, Dirty Harry) is settled by the file's own length when exactly
+    one of the listed films has a running time within 8 minutes of it.
+    """
     try:
         import filler
         found = filler.lookup_film({'server_url': server}, f'{title} ({year})' if year else title)
     except Exception:
         return None
-    if not found or not found[1]:
+    if found and found[1]:
+        return found[0], str(found[1]), int(found[2] or 0)
+    if year or not minutes or minutes < 60:
         return None
-    return found[0], str(found[1]), int(found[2] or 0)
+    try:
+        import filler
+        import recording_agent as agent
+        key = agent._title_key(title)
+        close = []
+        for m in _matches(server, title):
+            if agent._title_key(agent.split_title_year(m.get('title', ''))[0]) != key:
+                continue
+            got = re.search(r'(\d+)', str(m.get('runtime') or ''))
+            run = int(got.group(1)) if got else 0
+            if run and abs(run - minutes) <= 8 and str(m.get('year', ''))[:4]:
+                close.append((m.get('title') or title, str(m['year'])[:4], run))
+        return close[0] if len({c[1] for c in close}) == 1 else None
+    except Exception:
+        return None
 
 
 def examine(path, movies_dir, tv_dir, server, ffprobe, ffmpeg, cache, max_errors):
@@ -132,9 +167,11 @@ def examine(path, movies_dir, tv_dir, server, ffprobe, ffmpeg, cache, max_errors
     else:
         facts = triage.probe(path, ffprobe)
         errors = review.count_decode_errors(path, ffmpeg) if facts['video'] else None
-        found = identify(server, title, year) if server and title else None
+        ident = None
+    if not ident:    # a film not recognised last time is looked up again: the name guess or the search may have improved
+        found = identify(server, title, year, facts['minutes']) if server and title else None
         ident = list(found) if found else None
-        cache[path] = {'fingerprint': finger, 'errors': errors, 'facts': dict(facts), 'ident': ident}
+    cache[path] = {'fingerprint': finger, 'errors': errors, 'facts': dict(facts), 'ident': ident}
     clean_title, clean_year, runtime = (ident[0], ident[1], ident[2]) if ident else (title, year, 0)
     info = {'video': facts['video'], 'audio': facts['audio'], 'errors': errors, 'minutes': facts['minutes'],
             'runtime': runtime, 'identified': bool(ident), 'tv': False, 'plex_minutes': 0, 'plex_errors': None,
