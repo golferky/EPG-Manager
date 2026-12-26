@@ -26,6 +26,23 @@ class GuessTitle(unittest.TestCase):
         self.assertEqual(g('The_Angry_Birds_Movie_20260109_174500.ts'), ('The Angry Birds Movie', ''))
 
 
+class Identify(unittest.TestCase):
+    def test_several_years_are_settled_by_the_file_length(self):
+        import filler
+        old_look, old_matches = filler.lookup_film, ext._matches
+        filler.lookup_film = lambda cfg, title: None
+        ext._matches = lambda server, title: [
+            {'title': 'Terminator 2: Judgment Day', 'year': '1991', 'runtime': '137 min'},
+            {'title': 'Terminator 2: Judgment Day', 'year': '2003', 'runtime': '40 min'}]
+        try:
+            self.assertEqual(ext.identify('http://x', 'Terminator 2 Judgment Day', '', 139),
+                             ('Terminator 2: Judgment Day', '1991', 137))
+            self.assertIsNone(ext.identify('http://x', 'Terminator 2 Judgment Day', '', 0))
+            self.assertIsNone(ext.identify('http://x', 'Terminator 2 Judgment Day', '', 90))
+        finally:
+            filler.lookup_film, ext._matches = old_look, old_matches
+
+
 class Classify(unittest.TestCase):
     def test_groups(self):
         c = lambda **kw: ext.classify(info(**kw))[0]
