@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """One-off check of film files on an external drive (.ts and other video files): which are good, which can go.
 
-Run on the Mac mini (the drive must be mounted there):
+Run on the Mac mini (the drive must be mounted there).  With no folder given, a Finder window opens so you can click
+through the drives and folders to the one to check:
+    python3 ~/EPG-Manager/mac/check_external_titles.py
     python3 ~/EPG-Manager/mac/check_external_titles.py "/Volumes/DRIVE/Folder"            look and report, change nothing
     python3 ~/EPG-Manager/mac/check_external_titles.py "/Volumes/DRIVE/Folder" --apply     also use Wanted
     python3 ~/EPG-Manager/mac/check_external_titles.py "/Volumes/DRIVE/Folder" --delete    also delete (--apply is included;
@@ -30,6 +32,7 @@ Results are remembered in external_titles_cache.json there, so a second run only
 import argparse
 import os
 import re
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -229,6 +232,20 @@ def delete_files(files, log_path, input_fn=input, remove=os.remove):
     return deleted
 
 
+def choose_folder(run=None):
+    """Open the Mac's folder chooser (starting at the mounted drives) and return the chosen folder, or '' if cancelled."""
+    run = run or subprocess.run
+    script = ('POSIX path of (choose folder with prompt "Choose the folder with the films to check" '
+              'default location (POSIX file "/Volumes"))')
+    try:
+        done = run(['osascript', '-e', script], capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return ''
+    if done.returncode != 0:
+        return ''
+    return done.stdout.strip().rstrip('/') or ''
+
+
 def video_files(folder):
     found = []
     for root, _dirs, files in os.walk(folder):
@@ -240,12 +257,18 @@ def video_files(folder):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('folder', help='the folder on the external drive')
+    parser.add_argument('folder', nargs='?', default='', help='the folder on the external drive (leave out to choose it in Finder)')
     parser.add_argument('--config', default='~/EPG-Manager/recording_agent.json')
     parser.add_argument('--max-errors', type=int, default=0, help='decode errors a "good" copy may have (default 0)')
     parser.add_argument('--apply', action='store_true', help='put damaged and short films on Wanted')
     parser.add_argument('--delete', action='store_true', help='delete damaged copies (once on Wanted) and copies Plex has')
     args = parser.parse_args(argv)
+    if not args.folder:
+        print('A Finder window is opening: click through to the folder with the films, then press Choose ...')
+        args.folder = choose_folder()
+        if not args.folder:
+            print('No folder was chosen (or the chooser could not open).  You can also give the folder after the command.')
+            return 1
     if not os.path.isdir(args.folder):
         print(f'Cannot open {args.folder}. Is the drive mounted?')
         return 1
