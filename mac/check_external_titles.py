@@ -66,6 +66,7 @@ def guess_title(filename):
     """(title, year) guessed from a file name; year is '' when the name has none."""
     stem = os.path.splitext(os.path.basename(filename))[0]
     stem = re.sub(r'\s+-\s+\d{4}-\d{2}-\d{2}.*$', '', stem)          # the recorder's "- 2026-12-01_2000" tail
+    stem = re.sub(r'[ _.-]+(?:19|20)\d{6}[ _.-]+\d{4,6}$', '', stem)    # the older "_20260118_230500" tail
     text = re.sub(r'[._]+', ' ', stem)
     year = ''
     found = re.search(r'[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]|\s((?:19|20)\d{2})(?:\s|$)', text)
