@@ -14,7 +14,7 @@ asks the dashboard's IMDb/OMDb search for the film's year and running time, deco
 counts the errors, and checks Plex.  Then it puts the file in one group:
     Plex has it        Plex already has an equal or longer copy that decodes well: this file adds nothing
                        (--delete removes it, even when this copy is good)
-    Damaged            decode errors (more than --max-errors, default 0), no audio, or unreadable, and Plex has no
+    Damaged            decode errors (more than --max-errors, default 49: 50 or more is damaged), no audio, or unreadable, and Plex has no
                        good copy: with --apply the film goes on Wanted (the dashboard ignores one already there);
                        --delete removes the file, but only once the film is on Wanted
     Good and complete  decodes with no errors and is nearly the whole film: a candidate for Plex (never added
@@ -104,6 +104,9 @@ def classify(info):
     better = ''
     if plex and minutes > plex + 1:
         better = f'; longer than the copy in Plex ({plex:.0f} min)'
+    if runtime and minutes > 1.5 * runtime + 15:
+        return 'short', (f"the file's clock says {minutes:.0f} min for a {runtime} min film, so its length cannot be trusted "
+                         f'(a .ts with broken timestamps); watch it by eye' + better)
     if runtime and minutes >= NEARLY_WHOLE * runtime:
         return 'complete', f'{minutes:.0f} of {runtime} min, no errors' + better
     if runtime:
@@ -297,7 +300,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('folder', nargs='?', default='', help='the folder on the external drive (leave out to choose it in Finder)')
     parser.add_argument('--config', default='~/EPG-Manager/recording_agent.json')
-    parser.add_argument('--max-errors', type=int, default=0, help='decode errors a "good" copy may have (default 0)')
+    parser.add_argument('--max-errors', type=int, default=DAMAGED_ERROR_LINES - 1,
+                        help='decode errors a "good" copy may have (default 49: 1 to 49 is minor, as everywhere else)')
     parser.add_argument('--apply', action='store_true', help='put damaged and short films on Wanted')
     parser.add_argument('--delete', action='store_true', help='delete damaged copies (once on Wanted) and copies Plex has')
     args = parser.parse_args(argv)

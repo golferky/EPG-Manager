@@ -44,6 +44,17 @@ class Identify(unittest.TestCase):
 
 
 class Classify(unittest.TestCase):
+    def test_absurd_length_is_not_complete(self):
+        v, text = ext.classify(info(minutes=1446.0, runtime=122))
+        self.assertEqual(v, 'short')
+        self.assertIn('cannot be trusted', text)
+
+    def test_default_allows_minor_errors(self):
+        import subprocess, sys
+        out = subprocess.run([sys.executable, ext.__file__, '--help'], capture_output=True, text=True).stdout
+        self.assertIn('default 49', out)
+        self.assertEqual(ext.classify(info(errors=3, max_errors=ext.DAMAGED_ERROR_LINES - 1))[0], 'complete')
+
     def test_groups(self):
         c = lambda **kw: ext.classify(info(**kw))[0]
         self.assertEqual(c(plex_minutes=101, plex_errors=0), 'redundant')
