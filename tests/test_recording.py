@@ -9885,6 +9885,12 @@ class WantedImdbReviewTests(unittest.TestCase):
     def _one(self, row, answer):
         return server._imdb_review_one(row, "k", lookup=lambda params, key: answer)
 
+    def test_no_year_is_a_guess_and_never_fixable(self):
+        r = self._one(self._row("Adore", "", ""),
+                      {"Response": "True", "Title": "Adore", "Year": "2022", "imdbID": "tt1"})
+        self.assertEqual(r["verdict"], "no_year")
+        self.assertIsNone(r["fix"])
+
     def test_punctuation_alone_is_not_a_mismatch(self):
         r = self._one(self._row("Ace Ventura Pet Detective", "1994", "tt0109040"),
                       {"Response": "True", "Title": "Ace Ventura: Pet Detective", "Year": "1994", "imdbID": "tt0109040"})
