@@ -9832,6 +9832,52 @@ class VodForeignCategoryTests(unittest.TestCase):
         self.assertEqual(cats_out, ["1"])
 
 
+class WantedImdbReviewTmdbTests(unittest.TestCase):
+    def _lookup(self, answers):
+        calls = []
+
+        def fake(path, cfg, **params):
+            calls.append(path)
+            for prefix, answer in answers.items():
+                if path.startswith(prefix):
+                    return answer
+            return {}
+        with mock.patch.object(server, "_tmdb_json", side_effect=fake):
+            return calls, fake
+
+    def test_id_lookup_uses_find_and_answers_in_omdb_shape(self):
+        answers = {"find/tt0109040": {"movie_results": [
+            {"id": 1, "title": "Ace Ventura: Pet Detective", "release_date": "1994-02-04"}]}}
+        with mock.patch.object(server, "_tmdb_json", side_effect=lambda path, cfg, **p: answers.get(path, {})):
+            out = server._tmdb_imdb_lookup({"tmdb_key": "x"})({"i": "tt0109040", "type": "movie"}, "")
+        self.assertEqual((out["Title"], out["Year"], out["imdbID"]), ("Ace Ventura: Pet Detective", "1994", "tt0109040"))
+
+    def test_title_search_prefers_exact_title_and_gets_imdb_id(self):
+        def fake(path, cfg, **p):
+            if path == "search/movie":
+                return {"results": [{"id": 5, "title": "Crash Course", "release_date": "2000-01-01"},
+                                    {"id": 6, "title": "Crash", "release_date": "2004-09-10"}]}
+            if path == "movie/6/external_ids":
+                return {"imdb_id": "tt0375679"}
+            return {}
+        with mock.patch.object(server, "_tmdb_json", side_effect=fake):
+            out = server._tmdb_imdb_lookup({"tmdb_key": "x"})({"t": "Crash", "type": "movie", "y": "2004"}, "")
+        self.assertEqual((out["Title"], out["Year"], out["imdbID"]), ("Crash", "2004", "tt0375679"))
+
+    def test_no_answer_is_a_could_not_check_not_a_mismatch(self):
+        with mock.patch.object(server, "_tmdb_json", return_value={}):
+            out = server._tmdb_imdb_lookup({"tmdb_key": "x"})({"i": "tt1", "type": "movie"}, "")
+        row = server._imdb_review_one({"id": 1, "title": "X", "year": "2000", "imdb_id": "tt1", "type": "movie"},
+                                      "", lookup=lambda p, k: out)
+        self.assertEqual(row["verdict"], "lookup_failed")
+
+    def test_one_year_apart_is_fine_with_slack_but_not_without(self):
+        answer = {"Response": "True", "Title": "Heat", "Year": "1996", "imdbID": "tt0113277"}
+        row = {"id": 1, "title": "Heat", "year": "1995", "imdb_id": "tt0113277", "type": "movie"}
+        self.assertEqual(server._imdb_review_one(row, "", lambda p, k: answer, year_slack=1)["verdict"], "ok")
+        self.assertEqual(server._imdb_review_one(row, "", lambda p, k: answer)["verdict"], "year_differs")
+
+
 class WantedImdbReviewTests(unittest.TestCase):
     def _row(self, title, year, imdb_id="", kind="movie", row_id=1):
         return {"id": row_id, "title": title, "year": year, "imdb_id": imdb_id, "type": kind}
