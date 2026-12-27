@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261227d"
+VERSION = "v20261227e"
 
 app = Flask(__name__)
 
@@ -10631,6 +10631,62 @@ def api_wanted_imdb_review():
 
 
 
+def _year_candidates(title, kind, cfg):
+    """TMDb's answers for a title with no year, most popular first: what a person chooses between."""
+    path = 'search/tv' if kind == 'series' else 'search/movie'
+    date_key = 'first_air_date' if kind == 'series' else 'release_date'
+    data = _tmdb_json(path, cfg, query=title)
+    out = []
+    for hit in (data.get('results') or [])[:6]:
+        out.append({'tmdb_id': hit.get('id'), 'title': hit.get('title') or hit.get('name') or '',
+                    'year': _clean_year(str(hit.get(date_key) or '')[:4]),
+                    'overview': (hit.get('overview') or '')[:180]})
+    return out
+
+
+@app.route('/epg-web/api/wanted/year-candidates')
+def api_wanted_year_candidates():
+    """Read-only: the films (or series) TMDb knows by the title of one Wanted row, for choosing the right year."""
+    cfg = load_config()
+    if not cfg.get('tmdb_key'):
+        return jsonify({'error': 'No TMDb key is set in the dashboard.'}), 400
+    rows = db_rows('SELECT * FROM wanted_titles WHERE id=?', (request.args.get('id', ''),))
+    if not rows:
+        return jsonify({'error': 'That Wanted row no longer exists.'}), 404
+    w = rows[0]
+    kind = 'series' if w.get('type') == 'series' else 'movie'
+    title = re.sub(r'\s*\(\d{4}\)\s*$', '', str(w.get('title') or '')).strip()
+    return jsonify({'id': w['id'], 'title': title, 'type': kind, 'candidates': _year_candidates(title, kind, cfg)})
+
+
+@app.route('/epg-web/api/wanted/set-year', methods=['POST'])
+def api_wanted_set_year():
+    """Save the choice made from year-candidates: TMDb's title, year and IMDb id for one Wanted row that has no year.
+    Refused when that film is already on Wanted (the extra is removed by hand) or when TMDb gives no IMDb id."""
+    cfg = load_config()
+    data = request.get_json(silent=True) or {}
+    rows = db_rows('SELECT * FROM wanted_titles ORDER BY title')
+    mine = next((w for w in rows if str(w.get('id')) == str(data.get('id'))), None)
+    if not mine:
+        return jsonify({'error': 'That Wanted row no longer exists.'}), 404
+    kind = 'series' if mine.get('type') == 'series' else 'movie'
+    path = ('tv/' if kind == 'series' else 'movie/') + str(int(data.get('tmdb_id') or 0))
+    date_key = 'first_air_date' if kind == 'series' else 'release_date'
+    detail = _tmdb_json(path, cfg)
+    ext = _tmdb_json(path + '/external_ids', cfg)
+    title = detail.get('title') or detail.get('name') or ''
+    year = _clean_year(str(detail.get(date_key) or '')[:4])
+    imdb_id = str(ext.get('imdb_id') or '')
+    if not (title and year and imdb_id):
+        return jsonify({'error': 'TMDb did not give a title, year and IMDb id for that choice. Nothing was changed.'}), 502
+    other = _find_wanted_duplicate(title, year, imdb_id, kind, rows=[w for w in rows if w is not mine])
+    if other:
+        return jsonify({'ok': False, 'error': "'%s' (%s) is already on Wanted, so this row is the extra one. Remove it with its X. Nothing was changed." % (title, year)}), 409
+    changed = _apply_imdb_fixes([{'id': mine['id'], 'title': mine.get('title') or '', 'year': mine.get('year') or '',
+                                  'fix': {'title': title, 'year': year, 'imdb_id': imdb_id}}])
+    return jsonify({'ok': True, 'changed': changed})
+
+
 @app.route('/epg-web/api/wanted', methods=['POST'])
 def api_wanted():
     data = request.json or {}
@@ -20245,6 +20301,30 @@ function downloadWantedNoAiring() {
   a.click();
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
 }
+async function wantedYearChoices(id) {
+  const spot = document.getElementById('wy-' + id);
+  spot.innerHTML = '<span style="color:#94a3b8">Looking...</span>';
+  try {
+    const r = await fetch('/epg-web/api/wanted/year-candidates?id=' + encodeURIComponent(id));
+    const d = await r.json();
+    if (d.error) { spot.innerHTML = '<span style="color:#f87171">' + esc(d.error) + '</span>'; return; }
+    if (!d.candidates.length) { spot.innerHTML = '<span style="color:#f87171">TMDb knows nothing by that name. Remove the row and add it again from the IMDb list.</span>'; return; }
+    spot.innerHTML = d.candidates.map(c => '<div style="margin:4px 0;color:#e2e8f0;"><button class="btn btn-primary btn-sm" onclick="wantedPickYear(' + id + ',' + c.tmdb_id + ')">'
+      + esc(c.title) + ' (' + esc(c.year || '?') + ')</button> <span style="color:#94a3b8;font-size:12px;">' + esc(c.overview) + '</span></div>').join('');
+  } catch (e) { spot.innerHTML = '<span style="color:#f87171">' + esc(String(e)) + '</span>'; }
+}
+async function wantedPickYear(id, tmdbId) {
+  const spot = document.getElementById('wy-' + id);
+  spot.innerHTML = '<span style="color:#94a3b8">Saving...</span>';
+  try {
+    const r = await fetch('/epg-web/api/wanted/set-year', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id: id, tmdb_id: tmdbId})});
+    const d = await r.json();
+    if (!d.ok) { spot.innerHTML = '<span style="color:#f87171">' + esc(d.error || 'Not saved') + '</span>'; return; }
+    spot.innerHTML = '<span style="color:#86efac">Saved: ' + esc(d.changed[0].now) + '</span>';
+    loadRecs();
+  } catch (e) { spot.innerHTML = '<span style="color:#f87171">' + esc(String(e)) + '</span>'; }
+}
 async function reviewWantedTitles(apply) {
   const box = document.getElementById('wanted-review');
   box.style.display = 'block';
@@ -20282,7 +20362,9 @@ async function reviewWantedTitles(apply) {
         + '<th style="padding:4px 8px;">On Wanted</th><th style="padding:4px 8px;">IMDb says</th><th style="padding:4px 8px;">What is wrong</th></tr>'
         + d.problems.map(p => '<tr style="border-top:1px solid #1e293b;"><td style="padding:5px 8px;">' + esc(p.title) + ' (' + esc(p.year || 'no year') + ')</td>'
           + '<td style="padding:5px 8px;">' + (p.imdb_title ? esc(p.imdb_title) + ' (' + esc(p.imdb_year) + ')' : '-') + '</td>'
-          + '<td style="padding:5px 8px;color:#fcd34d;">' + esc(labels[p.verdict] || p.verdict) + '</td></tr>').join('')
+          + '<td style="padding:5px 8px;color:#fcd34d;">' + esc(labels[p.verdict] || p.verdict)
+          + (p.verdict === 'no_year' || p.verdict === 'not_found' ? ' <button class="btn btn-ghost btn-sm" onclick="wantedYearChoices(' + p.id + ')">Choose year</button>' : '')
+          + '<div id="wy-' + p.id + '"></div></td></tr>').join('')
         + '</table>';
       if (fixable && !apply) {
         html += '<div style="margin-top:10px;"><button class="btn btn-primary btn-sm" onclick="reviewWantedTitles(true)">Fix the '

@@ -9943,6 +9943,41 @@ class WantedImdbReviewTests(unittest.TestCase):
         self.assertIn('id="wanted-review"', server.HTML)
 
 
+class WantedSetYearTests(unittest.TestCase):
+    def _post(self, rows, detail, ext, tmdb_id=7):
+        client = server.app.test_client()
+
+        def fake(path, cfg, **p):
+            return ext if path.endswith("external_ids") else detail
+        saved = []
+        with mock.patch.object(server, "db_rows", return_value=rows), \
+                mock.patch.object(server, "load_config", return_value={"tmdb_key": "x"}), \
+                mock.patch.object(server, "_tmdb_json", side_effect=fake), \
+                mock.patch.object(server, "db_run", side_effect=lambda *a, **k: saved.append(a)):
+            resp = client.post("/epg-web/api/wanted/set-year", json={"id": 1, "tmdb_id": tmdb_id})
+        return resp, saved
+
+    def test_choice_saves_title_year_and_id(self):
+        rows = [{"id": 1, "title": "Adore", "year": "", "imdb_id": "", "type": "movie"}]
+        resp, saved = self._post(rows, {"title": "Adore", "release_date": "2013-09-06"}, {"imdb_id": "tt1"})
+        self.assertTrue(resp.get_json()["ok"])
+        self.assertIn("2013", saved[0][1])
+        self.assertIn("tt1", saved[0][1])
+
+    def test_refused_when_that_film_is_already_on_wanted(self):
+        rows = [{"id": 1, "title": "Adore", "year": "", "imdb_id": "", "type": "movie"},
+                {"id": 2, "title": "Adore", "year": "2013", "imdb_id": "tt1", "type": "movie"}]
+        resp, saved = self._post(rows, {"title": "Adore", "release_date": "2013-09-06"}, {"imdb_id": "tt1"})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(saved, [])
+
+    def test_no_imdb_id_from_tmdb_changes_nothing(self):
+        rows = [{"id": 1, "title": "Adore", "year": "", "imdb_id": "", "type": "movie"}]
+        resp, saved = self._post(rows, {"title": "Adore", "release_date": "2013-09-06"}, {})
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(saved, [])
+
+
 class WantedDuplicateTests(unittest.TestCase):
     def _w(self, row_id, title, year, imdb_id="", kind="movie"):
         return {"id": row_id, "title": title, "year": year, "imdb_id": imdb_id, "type": kind, "created_at": "2026-11-14 10:00:00"}
