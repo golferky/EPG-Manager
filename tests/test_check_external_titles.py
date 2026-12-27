@@ -89,6 +89,10 @@ class Wanted(unittest.TestCase):
         names = sorted(r['name'] for r in ext.deletable(rows, on_wanted))
         self.assertEqual(names, ['A', 'C'])                                          # F is short: never deleted
 
+    def test_in_plex_only_deletes_nothing_else(self):
+        rows = [row('A', 'damaged'), row('C', 'redundant', in_plex=True), row('D', 'complete'), row('F', 'short')]
+        self.assertEqual([r['name'] for r in ext.deletable(rows, set())], ['C'])
+
     def test_a_failed_wanted_add_keeps_the_damaged_file(self):
         rows = [row('A', 'damaged')]
         on_wanted, problems = ext.use_wanted(rows, 'http://x', add=lambda s, r: 'dashboard down')
