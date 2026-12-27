@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261227f"
+VERSION = "v20261227g"
 
 app = Flask(__name__)
 
@@ -10516,7 +10516,23 @@ def _imdb_review_one(w, key, lookup=None, year_slack=0):
         return row
     if not isinstance(data, dict) or data.get('Response') == 'False':
         error = str((data or {}).get('Error', '')) if isinstance(data, dict) else ''
-        row.update(verdict='lookup_failed' if 'limit' in error.lower() else 'not_found', note=error[:120])
+        if 'limit' in error.lower():
+            row.update(verdict='lookup_failed', note=error[:120])
+            return row
+        row.update(verdict='not_found', note=error[:120])
+        if kind == 'movie':
+            # Outlander, Rawhide and MobLand are TV shows saved as movies: look for a series of that name.
+            try:
+                tv = lookup(dict(params, type='series'), key)
+            except Exception:
+                tv = None
+            if isinstance(tv, dict) and tv.get('Response') != 'False':
+                tv_title = _decode_entities(str(tv.get('Title') or ''))
+                tv_year = _imdb_year(tv.get('Year'))
+                close = (not year) or (not tv_year) or abs(int(year) - int(tv_year)) <= max(year_slack, 1)
+                if tv_title and fold_title(tv_title) == fold_title(title) and close:
+                    row.update(verdict='is_series', imdb_title=tv_title, imdb_year=tv_year,
+                               series={'title': tv_title, 'year': tv_year, 'imdb_id': str(tv.get('imdbID') or '')})
         return row
     found_title = _decode_entities(str(data.get('Title') or ''))
     found_year = _imdb_year(data.get('Year'))
@@ -10720,6 +10736,33 @@ def api_wanted_year_candidates():
     kind = 'series' if w.get('type') == 'series' else 'movie'
     title = re.sub(r'\s*\(\d{4}\)\s*$', '', str(w.get('title') or '')).strip()
     return jsonify({'id': w['id'], 'title': title, 'type': kind, 'candidates': _year_candidates(title, kind, cfg)})
+
+
+@app.route('/epg-web/api/wanted/set-type', methods=['POST'])
+def api_wanted_set_type():
+    """Move one Wanted MOVIE row that is really a TV show to Wanted Series, after checking again that TMDb knows a
+    series of that name (the IMDb review's `is_series`).  Saves the series' title, year and IMDb id.  Refused when
+    that series is already on Wanted.  Moving it makes the Wanted pass book the series' missing episodes."""
+    cfg = load_config()
+    if not cfg.get('tmdb_key'):
+        return jsonify({'error': 'No TMDb key is set in the dashboard.'}), 400
+    rows = db_rows('SELECT * FROM wanted_titles ORDER BY title')
+    mine = next((w for w in rows if str(w.get('id')) == str((request.get_json(silent=True) or {}).get('id'))), None)
+    if not mine:
+        return jsonify({'error': 'That Wanted row no longer exists.'}), 404
+    if mine.get('type') == 'series':
+        return jsonify({'error': 'That row is already a series.'}), 400
+    checked = _imdb_review_one(mine, '', _tmdb_imdb_lookup(cfg), year_slack=1)
+    found = checked.get('series')
+    if checked.get('verdict') != 'is_series' or not found or not found.get('imdb_id') or not found.get('year'):
+        return jsonify({'error': 'TMDb does not clearly know a TV series by that name. Nothing was changed.'}), 409
+    if _find_wanted_duplicate(found['title'], found['year'], found['imdb_id'], 'series',
+                              rows=[w for w in rows if w is not mine]):
+        return jsonify({'error': "'%s' is already on Wanted as a series, so this row is the extra one. Remove it with its X." % found['title']}), 409
+    norm = found['title'].lower().replace("'", '').replace('-', ' ')
+    db_run('UPDATE wanted_titles SET type=?, title=?, normalized_title=?, year=?, imdb_id=?, updated_at=datetime("now") WHERE id=?',
+           ('series', found['title'], norm, found['year'], found['imdb_id'], mine['id']))
+    return jsonify({'ok': True, 'now': '%s (%s)' % (found['title'], found['year'])})
 
 
 @app.route('/epg-web/api/wanted/set-year', methods=['POST'])
@@ -20393,6 +20436,18 @@ async function wantedAutoYears(apply) {
     if (apply) loadRecs();
   } catch (e) { box.innerHTML = '<span style="color:#f87171">' + esc(String(e)) + '</span>'; }
 }
+async function wantedMoveToSeries(id) {
+  if (!confirm('Move this to Wanted Series? EPG Manager will then record the missing episodes of the show. To drop it instead, close this and use the X on its row.')) return;
+  const spot = document.getElementById('wy-' + id);
+  spot.innerHTML = '<span style="color:#94a3b8">Moving...</span>';
+  try {
+    const r = await fetch('/epg-web/api/wanted/set-type', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id: id})});
+    const d = await r.json();
+    if (!d.ok) { spot.innerHTML = '<span style="color:#f87171">' + esc(d.error || 'Not moved') + '</span>'; return; }
+    spot.innerHTML = '<span style="color:#86efac">Moved to Wanted Series as ' + esc(d.now) + '</span>';
+    loadRecs();
+  } catch (e) { spot.innerHTML = '<span style="color:#f87171">' + esc(String(e)) + '</span>'; }
+}
 async function wantedYearChoices(id) {
   const spot = document.getElementById('wy-' + id);
   spot.innerHTML = '<span style="color:#94a3b8">Looking...</span>';
@@ -20428,6 +20483,7 @@ async function reviewWantedTitles(apply) {
     no_id_other: 'No IMDb id saved, and IMDb does not agree: check by hand',
     no_year: 'No year saved: the guess shown may be another film of that name. Check by hand',
     not_found: 'IMDb could not find it',
+    is_series: 'This is a TV series, not a film',
     lookup_failed: 'Could not check (OMDb limit or error)'
   };
   try {
@@ -20455,6 +20511,7 @@ async function reviewWantedTitles(apply) {
         + d.problems.map(p => '<tr style="border-top:1px solid #1e293b;"><td style="padding:5px 8px;">' + esc(p.title) + ' (' + esc(p.year || 'no year') + ')</td>'
           + '<td style="padding:5px 8px;">' + (p.imdb_title ? esc(p.imdb_title) + ' (' + esc(p.imdb_year) + ')' : '-') + '</td>'
           + '<td style="padding:5px 8px;color:#fcd34d;">' + esc(labels[p.verdict] || p.verdict)
+          + (p.verdict === 'is_series' ? ' <button class="btn btn-primary btn-sm" onclick="wantedMoveToSeries(' + p.id + ')">Move to Series</button>' : '')
           + (p.verdict === 'no_year' || p.verdict === 'not_found' ? ' <button class="btn btn-ghost btn-sm" onclick="wantedYearChoices(' + p.id + ')">Choose year</button>' : '')
           + '<div id="wy-' + p.id + '"></div></td></tr>').join('')
         + '</table>';
