@@ -9943,6 +9943,49 @@ class WantedImdbReviewTests(unittest.TestCase):
         self.assertIn('id="wanted-review"', server.HTML)
 
 
+class WantedAutoYearTests(unittest.TestCase):
+    def _c(self, title, year, votes):
+        return {"tmdb_id": 1, "title": title, "year": year, "overview": "", "votes": votes}
+
+    def test_one_film_with_that_name_is_the_answer(self):
+        c = [self._c("Afterwards", "2008", 900), self._c("Afterwards Ever After", "2010", 5000)]
+        self.assertEqual(server._obvious_year_choice("Afterwards", c)["year"], "2008")
+
+    def test_punctuation_still_counts_as_the_same_name(self):
+        c = [self._c("A Dog's Purpose", "2017", 4000)]
+        self.assertEqual(server._obvious_year_choice("A Dog s Purpose", c)["year"], "2017")
+
+    def test_several_films_need_a_clear_winner(self):
+        close = [self._c("Adore", "2013", 900), self._c("Adore", "2022", 500)]
+        self.assertIsNone(server._obvious_year_choice("Adore", close))
+        clear = [self._c("Crash", "2004", 12000), self._c("Crash", "1996", 800)]
+        self.assertEqual(server._obvious_year_choice("Crash", clear)["year"], "2004")
+
+    def test_a_rare_winner_with_few_votes_is_not_trusted(self):
+        c = [self._c("Heat", "1995", 200), self._c("Heat", "1986", 10)]
+        self.assertIsNone(server._obvious_year_choice("Heat", c))
+
+    def test_report_changes_nothing_and_apply_saves_only_obvious_rows(self):
+        rows = [{"id": 1, "title": "Afterwards", "year": "", "imdb_id": "", "type": "movie"},
+                {"id": 2, "title": "Adore", "year": "", "imdb_id": "", "type": "movie"},
+                {"id": 3, "title": "Heat", "year": "1995", "imdb_id": "tt1", "type": "movie"}]
+
+        def cands(title, kind, cfg):
+            return ([self._c("Afterwards", "2008", 900)] if title == "Afterwards"
+                    else [self._c("Adore", "2013", 900), self._c("Adore", "2022", 500)])
+        saved = []
+        with mock.patch.object(server, "_year_candidates", side_effect=cands), \
+                mock.patch.object(server, "_tmdb_json", return_value={"imdb_id": "tt9"}), \
+                mock.patch.object(server, "db_run", side_effect=lambda *a, **k: saved.append(a)):
+            report = server._auto_pick_years(rows, {"tmdb_key": "x"}, False)
+            self.assertEqual(saved, [])
+            done = server._auto_pick_years(rows, {"tmdb_key": "x"}, True)
+        self.assertEqual([p["id"] for p in report["picked"]], [1])
+        self.assertEqual([u["id"] for u in report["unsure"]], [2])
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(done["checked"], 2)
+
+
 class WantedSetYearTests(unittest.TestCase):
     def _post(self, rows, detail, ext, tmdb_id=7):
         client = server.app.test_client()
