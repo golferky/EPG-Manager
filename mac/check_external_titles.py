@@ -304,6 +304,8 @@ def main(argv=None):
                         help='decode errors a "good" copy may have (default 49: 1 to 49 is minor, as everywhere else)')
     parser.add_argument('--apply', action='store_true', help='put damaged and short films on Wanted')
     parser.add_argument('--delete', action='store_true', help='delete damaged copies (once on Wanted) and copies Plex has')
+    parser.add_argument('--delete-in-plex', action='store_true',
+                        help='delete ONLY the copies Plex already has well; touches nothing else and does not use Wanted')
     args = parser.parse_args(argv)
     if not args.folder:
         print('A Finder window is opening: click through to the folder with the films, then press Choose ...')
@@ -340,6 +342,8 @@ def main(argv=None):
             print(f'  Problem: {problem}')
     if args.delete:
         delete_files(deletable(rows, on_wanted), os.path.join(config_dir, 'external_titles_deleted.log'))
+    elif args.delete_in_plex:
+        delete_files(deletable(rows, set()), os.path.join(config_dir, 'external_titles_deleted.log'))
     elif not args.apply:
         print('\nNothing was changed.  --apply uses Wanted; --delete also deletes what the report marks.')
     return 0
