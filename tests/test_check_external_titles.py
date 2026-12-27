@@ -132,3 +132,140 @@ class ChooseFolder(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def film(**kw):
+    base = {'path': '/drive/F/Alfie_20251223.ts', 'name': 'Alfie_20251223.ts', 'size': 3 * 10 ** 9, 'minutes': 111.0,
+            'verdict': 'complete', 'text': '', 'title': 'Alfie', 'year': '1966', 'in_plex': False, 'audio': True,
+            'video': True, 'errors': 0, 'runtime': 114, 'identified': True, 'plex_minutes': 0, 'plex_errors': None,
+            'plex_folder': ''}
+    base.update(kw)
+    return base
+
+
+class FixLengths(unittest.TestCase):
+    def test_which_files_need_a_real_length(self):
+        n = ext.needs_real_length
+        self.assertTrue(n(film(minutes=1400.0), 49))                       # a 114 min film that reads 1400
+        self.assertFalse(n(film(), 49))                                    # a sane length
+        self.assertFalse(n(film(minutes=1400.0, errors=80), 49))           # damaged: never
+        self.assertTrue(n(film(identified=False, runtime=0, minutes=900.0), 49))
+        self.assertFalse(n(film(identified=False, runtime=0, minutes=95.0), 49))
+
+    def test_the_remuxed_length_settles_the_verdict_and_names_the_film(self):
+        rows = [film(minutes=1400.0, verdict='short'), film(path='/drive/F/Titanic.ts', name='Titanic.ts', title='Titanic',
+                year='', runtime=0, identified=False, minutes=1580.0, verdict='other')]
+        made = []
+        found = lambda server, title, year, minutes: ('Titanic', '1997', 194) if title == 'Titanic' else None
+        changed = ext.fix_lengths(rows, 'srv', '', 'ffmpeg', 'ffprobe', 49,
+                                  remux=lambda src, dst, ff: (made.append(dst), True)[1],
+                                  probe=lambda path, ff: {'minutes': 112.0 if 'Alfie' in path else 195.0},
+                                  ident=found, free=lambda path: 10 ** 12, say=lambda *a: None)
+        self.assertEqual(len(changed), 2)
+        self.assertEqual(rows[0]['verdict'], 'complete')
+        self.assertEqual(rows[1]['verdict'], 'complete')
+        self.assertEqual(rows[1]['title'], 'Titanic')
+        self.assertTrue(all('/.remux/' in m for m in made))
+
+    def test_not_enough_room_changes_nothing(self):
+        rows = [film(minutes=1400.0, verdict='short')]
+        changed = ext.fix_lengths(rows, 'srv', '', 'ffmpeg', 'ffprobe', 49, remux=lambda *a: True,
+                                  probe=lambda *a: {'minutes': 100}, free=lambda path: 1, say=lambda *a: None)
+        self.assertEqual(changed, [])
+        self.assertEqual(rows[0]['verdict'], 'short')
+
+    def test_scratch_folder_is_not_scanned_as_films(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, '.remux'))
+            for p in ('a.ts', os.path.join('.remux', 'a.mp4')):
+                open(os.path.join(d, p), 'w').close()
+            self.assertEqual([os.path.basename(p) for p in ext.video_files(d)], ['a.ts'])
+
+
+class PlanAdditions(unittest.TestCase):
+    def test_only_clean_complete_identified_films(self):
+        adds, skipped = ext.plan_additions([film(), film(name='b.ts', path='/d/b.ts', title='B', errors=5),
+                                            film(name='c.ts', path='/d/c.ts', title='C', year=''),
+                                            film(name='d.ts', path='/d/d.ts', title='D', verdict='short')])
+        self.assertEqual([(r['title'], how) for r, how in adds], [('Alfie', 'add')])
+        self.assertEqual(len(skipped), 2)
+
+    def test_one_file_per_film(self):
+        a = film(minutes=114.0, name='a.ts', path='/d/a.ts')
+        b = film(minutes=120.0, name='b.ts', path='/d/b.ts')
+        adds, skipped = ext.plan_additions([b, a])
+        self.assertEqual([r['name'] for r, how in adds], ['a.ts'])
+        self.assertEqual(skipped[0][0]['name'], 'b.ts')
+
+    def test_plex_copy_replaced_only_when_cut_short_or_damaged(self):
+        short = film(title='King Kong', year='2005', in_plex=True, plex_minutes=27, plex_folder='King Kong (2005)',
+                    minutes=191.0, runtime=187, name='k.ts', path='/d/k.ts')
+        similar = film(in_plex=True, plex_minutes=108, plex_folder='Alfie (1966)')
+        damaged = film(title='Heat', year='1995', in_plex=True, plex_minutes=170, plex_errors=300, name='h.ts', path='/d/h.ts')
+        adds, skipped = ext.plan_additions([short, similar, damaged])
+        self.assertEqual(sorted((r['title'], how) for r, how in adds), [('Heat', 'replace'), ('King Kong', 'replace')])
+        self.assertEqual(skipped[0][0]['title'], 'Alfie')
+
+
+class AddToPlex(unittest.TestCase):
+    def _setup(self, d):
+        drive, movies = os.path.join(d, 'drive'), os.path.join(d, 'Movies')
+        os.makedirs(drive)
+        os.makedirs(movies)
+        src = os.path.join(drive, 'Alfie.ts')
+        open(src, 'wb').write(b'x' * 100)
+        return drive, movies, src
+
+    def _run(self, adds, movies, answer='ADD', count=0, minutes=114.0):
+        def fake_remux(src, dst, ff):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            open(dst, 'wb').write(b'm' * 90)
+            return True
+        out = []
+        n = ext.add_to_plex(adds, movies, 'ffmpeg', 'ffprobe', os.path.join(movies, '..', 'added.log'),
+                            input_fn=lambda prompt: answer, remux=fake_remux, probe=lambda p, f: {'minutes': minutes},
+                            count_errors=lambda p, f: count, say=lambda *a: out.append(' '.join(map(str, a))),
+                            free=lambda p: 10 ** 12)
+        return n, out
+
+    def test_needs_a_typed_add(self):
+        with tempfile.TemporaryDirectory() as d:
+            drive, movies, src = self._setup(d)
+            n, _ = self._run([(film(path=src), 'add')], movies, answer='yes')
+            self.assertEqual(n, 0)
+            self.assertEqual(os.listdir(movies), [])
+
+    def test_a_new_film_is_made_into_mp4_copied_and_the_original_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            drive, movies, src = self._setup(d)
+            n, _ = self._run([(film(path=src), 'add')], movies)
+            self.assertEqual(n, 1)
+            self.assertTrue(os.path.isfile(os.path.join(movies, 'Alfie (1966)', 'Alfie (1966).mp4')))
+            self.assertTrue(os.path.isfile(src))                                    # the drive file is untouched
+            self.assertFalse(os.path.exists(os.path.join(drive, '.remux', 'Alfie.mp4')))   # scratch removed
+            self.assertIn('add', open(os.path.join(d, 'added.log')).read())
+
+    def test_errors_in_the_new_mp4_stop_the_add(self):
+        with tempfile.TemporaryDirectory() as d:
+            drive, movies, src = self._setup(d)
+            n, _ = self._run([(film(path=src), 'add')], movies, count=3)
+            self.assertEqual(n, 0)
+            self.assertEqual(os.listdir(movies), [])
+
+    def test_a_cut_short_plex_copy_is_moved_aside_not_deleted(self):
+        with tempfile.TemporaryDirectory() as d:
+            drive, movies, src = self._setup(d)
+            old = os.path.join(movies, 'Alfie (1966)')
+            os.makedirs(old)
+            open(os.path.join(old, 'Alfie.mkv'), 'wb').write(b'old')
+            n, _ = self._run([(film(path=src, in_plex=True, plex_minutes=27, plex_folder='Alfie (1966)'), 'replace')], movies)
+            self.assertEqual(n, 1)
+            self.assertEqual(sorted(os.listdir(old)), ['Alfie (1966).mp4'])
+            self.assertEqual(open(os.path.join(d, 'Movies Replaced', 'Alfie (1966)', 'Alfie.mkv'), 'rb').read(), b'old')
+
+    def test_no_room_in_plex_adds_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            drive, movies, src = self._setup(d)
+            n = ext.add_to_plex([(film(path=src), 'add')], movies, 'f', 'p', os.path.join(d, 'l'), input_fn=lambda p: 'ADD',
+                                free=lambda p: 1, say=lambda *a: None)
+            self.assertEqual(n, 0)
