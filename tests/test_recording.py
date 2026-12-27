@@ -9986,6 +9986,48 @@ class WantedAutoYearTests(unittest.TestCase):
         self.assertEqual(done["checked"], 2)
 
 
+class WantedIsSeriesTests(unittest.TestCase):
+    def _lookup(self, movie, tv):
+        return lambda params, key: tv if params.get("type") == "series" else movie
+
+    def _row(self, title, year):
+        return {"id": 1, "title": title, "year": year, "imdb_id": "", "type": "movie"}
+
+    def test_a_show_saved_as_a_film_is_flagged(self):
+        nope = {"Response": "False", "Error": "Not found"}
+        show = {"Response": "True", "Title": "Rawhide", "Year": "1959", "imdbID": "tt0052520"}
+        r = server._imdb_review_one(self._row("Rawhide", "1959"), "", self._lookup(nope, show), 1)
+        self.assertEqual(r["verdict"], "is_series")
+        self.assertEqual(r["series"]["imdb_id"], "tt0052520")
+        self.assertIsNone(r["fix"])
+
+    def test_a_different_show_with_another_year_is_not_flagged(self):
+        nope = {"Response": "False", "Error": "Not found"}
+        show = {"Response": "True", "Title": "Outlander", "Year": "2014", "imdbID": "tt3006802"}
+        r = server._imdb_review_one(self._row("Outlander", "1990"), "", self._lookup(nope, show), 1)
+        self.assertEqual(r["verdict"], "not_found")
+
+    def test_nothing_found_either_way_stays_not_found(self):
+        nope = {"Response": "False", "Error": "Not found"}
+        r = server._imdb_review_one(self._row("Zzz", "2000"), "", self._lookup(nope, nope), 1)
+        self.assertEqual(r["verdict"], "not_found")
+
+    def test_move_to_series_changes_the_type_and_refuses_a_duplicate(self):
+        rows = [{"id": 1, "title": "Rawhide", "year": "1959", "imdb_id": "", "type": "movie"}]
+        nope = {"Response": "False", "Error": "Not found"}
+        show = {"Response": "True", "Title": "Rawhide", "Year": "1959", "imdbID": "tt0052520"}
+        for existing, expect in (([], 200), ([{"id": 2, "title": "Rawhide", "year": "1959", "imdb_id": "tt0052520",
+                                               "type": "series"}], 409)):
+            saved = []
+            with mock.patch.object(server, "db_rows", return_value=rows + existing), \
+                    mock.patch.object(server, "load_config", return_value={"tmdb_key": "x"}), \
+                    mock.patch.object(server, "_tmdb_imdb_lookup", return_value=self._lookup(nope, show)), \
+                    mock.patch.object(server, "db_run", side_effect=lambda *a, **k: saved.append(a)):
+                resp = server.app.test_client().post("/epg-web/api/wanted/set-type", json={"id": 1})
+            self.assertEqual(resp.status_code, expect)
+            self.assertEqual(len(saved), 1 if expect == 200 else 0)
+
+
 class WantedSetYearTests(unittest.TestCase):
     def _post(self, rows, detail, ext, tmdb_id=7):
         client = server.app.test_client()
