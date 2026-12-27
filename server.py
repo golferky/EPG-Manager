@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261227a"
+VERSION = "v20261227b"
 
 app = Flask(__name__)
 
@@ -10432,6 +10432,63 @@ def _queued_bookings_for_title(title):
     return [r[0] for r in rows]
 
 
+def _wanted_plain_title(text):
+    return fold_title(re.sub(r'\s*\(\d{4}\)\s*$', '', str(text or '')).strip())
+
+
+def _find_wanted_duplicate(title, year, imdb_id, item_type, rows=None):
+    """The Wanted row that already holds this title, or None: the same IMDb id, or the same title (punctuation, case and a
+    leading "The" ignored) and year.  Two rows that both carry an IMDb id and the ids differ are different titles."""
+    rows = db_rows('SELECT * FROM wanted_titles') if rows is None else rows
+    plain, imdb_id, year = _wanted_plain_title(title), str(imdb_id or '').strip(), _clean_year(year)
+    for w in rows:
+        if (w.get('type') or 'movie') != item_type:
+            continue
+        have = str(w.get('imdb_id') or '').strip()
+        if imdb_id and have == imdb_id:
+            return w
+        if imdb_id and have:
+            continue
+        if plain and _wanted_plain_title(w.get('title')) == plain and _clean_year(w.get('year')) == year:
+            return w
+    return None
+
+
+def _wanted_duplicate_groups(rows):
+    """Groups of two or more Wanted rows that are the same title: the same IMDb id, or the same title and year."""
+    parent = {}
+
+    def find(x):
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    owners = {}
+    for w in rows:
+        node = ('row', w['id'])
+        find(node)
+        keys = []
+        if str(w.get('imdb_id') or '').strip():
+            keys.append(('id', str(w['imdb_id']).strip()))
+        keys.append(('ty', w.get('type') or 'movie', _wanted_plain_title(w.get('title')), _clean_year(w.get('year'))))
+        for key in keys:
+            if key in owners:
+                parent[find(node)] = find(owners[key])
+            else:
+                owners[key] = node
+    groups = {}
+    for w in rows:
+        groups.setdefault(find(('row', w['id'])), []).append(w)
+    out = []
+    for members in groups.values():
+        if len(members) > 1:
+            out.append([{'id': m['id'], 'title': m['title'], 'year': m['year'], 'imdb_id': m.get('imdb_id') or '',
+                         'added': _wanted_age(m.get('created_at'))[1]} for m in sorted(members, key=lambda m: m['id'])])
+    return out
+
+
+
 def _imdb_year(text):
     found = re.search(r'(\d{4})', str(text or ''))
     return found.group(1) if found else ''
@@ -10515,6 +10572,7 @@ def api_wanted_imdb_review():
     results, counts = _imdb_review(rows, key)
     body = {'checked': len(results), 'counts': counts,
             'problems': [r for r in results if r['verdict'] != 'ok'],
+            'duplicates': _wanted_duplicate_groups(rows),
             'omdb_used_today': _omdb_budget.get('used', 0), 'omdb_daily_budget': OMDB_DAILY_BUDGET}
     if request.method == 'POST' and (request.get_json(silent=True) or {}).get('apply'):
         body['changed'] = _apply_imdb_fixes(results)
@@ -10537,6 +10595,14 @@ def api_wanted():
         if not year:
             what = 'A series' if item_type == 'series' else 'A movie'
             return jsonify({'error': f'{what} needs a year. Pick it from the list so the right title is recorded.'}), 400
+        existing = _find_wanted_duplicate(title, year, imdb_id, item_type)
+        if existing:
+            if imdb_id and not str(existing.get('imdb_id') or '').strip():
+                db_run("UPDATE wanted_titles SET imdb_id=?, updated_at=datetime('now') WHERE id=?", (imdb_id, existing['id']))
+            added = _wanted_age(existing.get('created_at'))[1]
+            return jsonify({'ok': True, 'already': True, 'id': existing['id'], 'added': added,
+                            'message': f"'{existing['title']}' ({existing['year']}) is already on Wanted"
+                                       + (f', added {added}' if added else '') + '. Nothing was added.'})
         norm  = title.lower().replace("'",'').replace('-',' ')
         # The chooser supplies OMDb's canonical title, year, and IMDb ID.
         # Preserve that provenance so a typed nickname never becomes the
@@ -19654,7 +19720,7 @@ async function finderWanted(btn) {
     const r = await post('/epg-web/api/wanted', {action: 'add', title: f.title, year: f.year, type: 'movie'});
     if (r && r.ok === false) { setEl('finder-status', r.error || 'Could not add it.', 'err'); btn.disabled = false; return; }
     f.on_wanted = true; renderFinder();
-    setEl('finder-status', f.title + ' added to Wanted.', 'ok');
+    setEl('finder-status', r && r.already ? r.message : f.title + ' added to Wanted.', r && r.already ? 'err' : 'ok');
   } catch (e) { setEl('finder-status', 'Could not add it: ' + e, 'err'); btn.disabled = false; }
 }
 function finderLike(btn) {
@@ -20155,6 +20221,10 @@ async function reviewWantedTitles(apply) {
       html += '<div style="color:#86efac;margin-bottom:8px;">Saved ' + d.changed.length + ' change(s): '
         + d.changed.map(c => esc(c.was) + ' to ' + esc(c.now)).join('; ') + '</div>';
     }
+    if (d.duplicates && d.duplicates.length) {
+      html += '<div style="margin:8px 0;color:#fcd34d;">' + d.duplicates.length + ' title(s) are on Wanted more than once. Remove the extra with its ✕ on the list below: '
+        + d.duplicates.map(g => g.map(m => esc(m.title) + ' (' + esc(m.year || 'no year') + (m.added ? ', added ' + esc(m.added) : '') + ')').join(' and ')).join('; ') + '</div>';
+    }
     if (d.problems.length) {
       html += '<table style="width:100%;border-collapse:collapse;font-size:13px;"><tr style="color:#94a3b8;text-align:left;">'
         + '<th style="padding:4px 8px;">On Wanted</th><th style="padding:4px 8px;">IMDb says</th><th style="padding:4px 8px;">What is wrong</th></tr>'
@@ -20167,8 +20237,8 @@ async function reviewWantedTitles(apply) {
           + fixable + ' that can be fixed (saves IMDb title, year and id)</button> '
           + '<span style="color:#94a3b8;font-size:12px;">Nothing else is touched. The rest need your eyes.</span></div>';
       }
-    } else {
-      html += '<div style="color:#86efac;">Every Wanted title matches IMDb.</div>';
+    } else if (!(d.duplicates && d.duplicates.length)) {
+      html += '<div style="color:#86efac;">Every Wanted title matches IMDb, and none is on the list twice.</div>';
     }
     box.innerHTML = html;
     if (apply) loadRecs();
@@ -20522,6 +20592,7 @@ async function chooseWantedMovie(index) {
     action:'add', title:movie.title, year:movie.year, imdb_id:movie.imdb_id, type
   });
   if (response && response.error) { setEl(statusId, response.error, 'err'); return; }
+  if (response && response.already) { setEl(statusId, response.message, 'err'); loadRecs(); return; }
   setEl(statusId, `Added ${type === 'series' ? 'series' : 'movie'} “${movie.title}” (${movie.year}) to Wanted.`, 'ok');
   if (statusId === 'pm-status') document.getElementById('pm-wanted-wrap').style.display = 'none';
   loadRecs();

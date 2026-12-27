@@ -9889,3 +9889,51 @@ class WantedImdbReviewTests(unittest.TestCase):
     def test_the_button_and_panel_are_on_the_page(self):
         self.assertIn("reviewWantedTitles", server.HTML)
         self.assertIn('id="wanted-review"', server.HTML)
+
+
+class WantedDuplicateTests(unittest.TestCase):
+    def _w(self, row_id, title, year, imdb_id="", kind="movie"):
+        return {"id": row_id, "title": title, "year": year, "imdb_id": imdb_id, "type": kind, "created_at": "2026-11-14 10:00:00"}
+
+    def test_same_id_or_same_title_and_year_is_a_duplicate(self):
+        rows = [self._w(1, "Ace Ventura: Pet Detective", "1994", "tt0109040")]
+        find = server._find_wanted_duplicate
+        self.assertEqual(find("Ace Ventura Pet Detective", "1994", "", "movie", rows)["id"], 1)
+        self.assertEqual(find("Something else", "1994", "tt0109040", "movie", rows)["id"], 1)
+        self.assertEqual(find("ace ventura - pet detective (1994)", "1994", "", "movie", rows)["id"], 1)
+
+    def test_another_year_other_id_or_other_type_is_not(self):
+        rows = [self._w(1, "Crash", "2004", "tt0375679")]
+        find = server._find_wanted_duplicate
+        self.assertIsNone(find("Crash", "1996", "", "movie", rows))
+        self.assertIsNone(find("Crash", "2004", "tt9999999", "movie", rows))
+        self.assertIsNone(find("Crash", "2004", "", "series", rows))
+
+    def test_adding_a_title_already_there_adds_nothing_and_says_so(self):
+        rows = [self._w(5, "Ace Ventura: Pet Detective", "1994", "")]
+        with mock.patch.object(server, "db_rows", return_value=rows), \
+             mock.patch.object(server, "db_run", return_value=True) as run, \
+             mock.patch.object(server, "_start_auto_wanted_pass"):
+            data = server.app.test_client().post("/epg-web/api/wanted", json={
+                "action": "add", "title": "Ace Ventura Pet Detective", "year": "1994", "imdb_id": "tt0109040", "type": "movie"}).get_json()
+        self.assertTrue(data["already"])
+        self.assertIn("already on Wanted", data["message"])
+        sqls = [c.args[0] for c in run.call_args_list]
+        self.assertFalse(any("INSERT" in q for q in sqls))
+        self.assertTrue(any("UPDATE wanted_titles SET imdb_id" in q for q in sqls))   # the missing id is filled in
+
+    def test_a_new_title_is_added(self):
+        with mock.patch.object(server, "db_rows", return_value=[]), \
+             mock.patch.object(server, "db_run", return_value=True) as run, \
+             mock.patch.object(server, "_start_auto_wanted_pass"):
+            data = server.app.test_client().post("/epg-web/api/wanted", json={
+                "action": "add", "title": "Heat", "year": "1995", "type": "movie"}).get_json()
+        self.assertEqual(data, {"ok": True})
+        self.assertTrue(any("INSERT" in c.args[0] for c in run.call_args_list))
+
+    def test_duplicate_groups_join_an_id_row_and_a_no_id_row(self):
+        rows = [self._w(1, "Heat", "1995", "tt0113277"), self._w(2, "Heat", "1995", ""),
+                self._w(3, "Mission Impossible 2", "2000", "tt0120755"), self._w(4, "Mission: Impossible II", "2000", "tt0120755"),
+                self._w(5, "Crash", "2004", "tt0375679"), self._w(6, "Crash", "1996", "tt0115964")]
+        groups = server._wanted_duplicate_groups(rows)
+        self.assertEqual(sorted(sorted(m["id"] for m in g) for g in groups), [[1, 2], [3, 4]])
