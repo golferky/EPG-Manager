@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261227c"
+VERSION = "v20261227d"
 
 app = Flask(__name__)
 
@@ -10530,6 +10530,10 @@ def _imdb_review_one(w, key, lookup=None, year_slack=0):
             row.update(verdict='title_differs', fix=fix)
         elif not same_year:
             row.update(verdict='year_differs', fix=fix)
+    elif not year:
+        # No year saved: IMDb's first answer may be a different film of the same name (Adore, Afraid), so it is
+        # only shown as a suggestion; a person picks the right one by adding it again from the IMDb list.
+        row.update(verdict='no_year')
     elif same_title and same_year:
         row.update(verdict='no_id_match', fix=fix)
     else:
@@ -20250,6 +20254,7 @@ async function reviewWantedTitles(apply) {
     year_differs: 'IMDb has a different year',
     no_id_match: 'No IMDb id saved (IMDb has this film: the id can be filled in)',
     no_id_other: 'No IMDb id saved, and IMDb does not agree: check by hand',
+    no_year: 'No year saved: the guess shown may be another film of that name. Check by hand',
     not_found: 'IMDb could not find it',
     lookup_failed: 'Could not check (OMDb limit or error)'
   };
