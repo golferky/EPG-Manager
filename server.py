@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261227e"
+VERSION = "v20261227f"
 
 app = Flask(__name__)
 
@@ -10640,8 +10640,71 @@ def _year_candidates(title, kind, cfg):
     for hit in (data.get('results') or [])[:6]:
         out.append({'tmdb_id': hit.get('id'), 'title': hit.get('title') or hit.get('name') or '',
                     'year': _clean_year(str(hit.get(date_key) or '')[:4]),
-                    'overview': (hit.get('overview') or '')[:180]})
+                    'overview': (hit.get('overview') or '')[:180], 'votes': int(hit.get('vote_count') or 0)})
     return out
+
+
+AUTO_YEAR_DOMINANCE = 5        # the best same-name film needs this many times the next one's votes
+AUTO_YEAR_MIN_VOTES = 300
+
+
+def _obvious_year_choice(title, candidates):
+    """The one candidate that is clearly the film meant by a title with no year, or None.  Only films with the very
+    same name (fold_title) count; one such film is the answer, several need a clear winner by TMDb votes."""
+    same = [c for c in candidates if c.get('year') and fold_title(c['title']) == fold_title(title)]
+    if len(same) == 1:
+        return same[0]
+    if len(same) > 1:
+        same.sort(key=lambda c: c.get('votes', 0), reverse=True)
+        if same[0]['votes'] >= AUTO_YEAR_MIN_VOTES and same[0]['votes'] >= AUTO_YEAR_DOMINANCE * max(1, same[1]['votes']):
+            return same[0]
+    return None
+
+
+def _auto_pick_years(rows, cfg, apply_it):
+    """For every Wanted row with no year, pick the obvious film (see _obvious_year_choice).  With ``apply_it`` the
+    choices are saved (title, year, IMDb id), unless that film is already on Wanted; otherwise only reported."""
+    from concurrent.futures import ThreadPoolExecutor
+    todo = [w for w in rows if not _clean_year(w.get('year'))]
+
+    def look(w):
+        kind = 'series' if w.get('type') == 'series' else 'movie'
+        title = re.sub(r'\s*\(\d{4}\)\s*$', '', str(w.get('title') or '')).strip()
+        cands = _year_candidates(title, kind, cfg)
+        return w, kind, title, _obvious_year_choice(title, cands), cands
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        looked = list(pool.map(look, todo))
+    picked, unsure, skipped = [], [], []
+    for w, kind, title, choice, cands in looked:
+        if not choice:
+            unsure.append({'id': w['id'], 'title': title, 'candidates': len(cands)})
+            continue
+        entry = {'id': w['id'], 'title': title, 'now': '%s (%s)' % (choice['title'], choice['year']),
+                 'tmdb_id': choice['tmdb_id']}
+        if apply_it:
+            path = ('tv/' if kind == 'series' else 'movie/') + str(int(choice['tmdb_id']))
+            imdb_id = str(_tmdb_json(path + '/external_ids', cfg).get('imdb_id') or '')
+            if not imdb_id:
+                skipped.append(dict(entry, why='TMDb gave no IMDb id'))
+                continue
+            if _find_wanted_duplicate(choice['title'], choice['year'], imdb_id, kind,
+                                      rows=[x for x in rows if x is not w]):
+                skipped.append(dict(entry, why='already on Wanted: remove the extra with its X'))
+                continue
+            _apply_imdb_fixes([{'id': w['id'], 'title': title, 'year': '',
+                                'fix': {'title': choice['title'], 'year': choice['year'], 'imdb_id': imdb_id}}])
+        picked.append(entry)
+    return {'checked': len(todo), 'picked': picked, 'unsure': unsure, 'skipped': skipped, 'applied': bool(apply_it)}
+
+
+@app.route('/epg-web/api/wanted/auto-years', methods=['POST'])
+def api_wanted_auto_years():
+    """POST {} reports which no-year Wanted rows have one obvious film; POST {"apply": true} saves those."""
+    cfg = load_config()
+    if not cfg.get('tmdb_key'):
+        return jsonify({'error': 'No TMDb key is set in the dashboard.'}), 400
+    rows = db_rows('SELECT * FROM wanted_titles ORDER BY title')
+    return jsonify(_auto_pick_years(rows, cfg, bool((request.get_json(silent=True) or {}).get('apply'))))
 
 
 @app.route('/epg-web/api/wanted/year-candidates')
@@ -15830,6 +15893,7 @@ tr:hover td{background:#141414;}
     <label style="font-size:12px;color:#cbd5e1;white-space:nowrap;cursor:pointer;" title="Films not in Plex that have no airing in the guide (or only on channels with ads)"><input id="wanted-noair" type="checkbox" onchange="wantedNoAiringChanged()"> Films with no airings</label>
     <button class="btn btn-ghost btn-sm" onclick="downloadWantedNoAiring()" title="Download those films as a spreadsheet (CSV), for deciding what to buy on disc">⬇ Download list</button>
     <button class="btn btn-ghost btn-sm" onclick="reviewWantedTitles(false)" title="Check every Wanted title and year against IMDb, so a wrong spelling or year cannot hide an airing. Changes nothing until you press Fix.">🔎 Check titles against IMDb</button>
+    <button class="btn btn-ghost btn-sm" onclick="wantedAutoYears(false)" title="For Wanted titles with no year, find the year where only one film has that name. Shows the list first; nothing is saved until you press Save.">📅 Fill in missing years</button>
     <span style="color:#94a3b8;font-size:12px;">EPG Manager watches the guide for what you add. The Age column shows how long each title has been waiting.</span>
   </div>
   <div class="card" id="wanted-review" style="display:none;margin-bottom:12px;"></div>
@@ -20300,6 +20364,34 @@ function downloadWantedNoAiring() {
   document.body.appendChild(a);
   a.click();
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+}
+async function wantedAutoYears(apply) {
+  const box = document.getElementById('wanted-review');
+  box.style.display = 'block';
+  box.innerHTML = '<span style="color:#94a3b8">Looking up every Wanted title that has no year. This can take a minute.</span>';
+  try {
+    const r = await fetch('/epg-web/api/wanted/auto-years', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({apply: !!apply})});
+    const d = await r.json();
+    if (d.error) { box.innerHTML = '<span style="color:#f87171">' + esc(d.error) + '</span>'; return; }
+    let html = '<div style="display:flex;justify-content:space-between;align-items:center;"><h2 style="margin:0;">🔎 Titles with no year</h2>'
+      + '<button class="btn btn-ghost btn-sm" onclick="document.getElementById(' + "'wanted-review'" + ').style.display=' + "'none'" + '">Close</button></div>'
+      + '<div style="margin:8px 0;color:#cbd5e1;">' + d.checked + ' titles have no year. ' + d.picked.length + ' have one obvious film'
+      + (d.applied ? ' (saved)' : '') + ', ' + d.unsure.length + ' are unsure (several films share the name: use Choose year in the IMDb check).</div>';
+    if (d.picked.length) {
+      html += '<table style="width:100%;border-collapse:collapse;font-size:13px;"><tr style="color:#94a3b8;text-align:left;"><th style="padding:4px 8px;">On Wanted</th><th style="padding:4px 8px;">'
+        + (d.applied ? 'Saved as' : 'Would become') + '</th></tr>'
+        + d.picked.map(p => '<tr style="border-top:1px solid #1e293b;"><td style="padding:5px 8px;">' + esc(p.title) + ' (no year)</td><td style="padding:5px 8px;">' + esc(p.now) + '</td></tr>').join('') + '</table>';
+    }
+    if (d.skipped && d.skipped.length) {
+      html += '<div style="margin-top:8px;color:#fcd34d;">Not saved: ' + d.skipped.map(x => esc(x.title) + ' (' + esc(x.why) + ')').join('; ') + '</div>';
+    }
+    if (!apply && d.picked.length) {
+      html += '<div style="margin-top:10px;"><button class="btn btn-primary btn-sm" onclick="wantedAutoYears(true)">Save these ' + d.picked.length + '</button></div>';
+    }
+    box.innerHTML = html;
+    if (apply) loadRecs();
+  } catch (e) { box.innerHTML = '<span style="color:#f87171">' + esc(String(e)) + '</span>'; }
 }
 async function wantedYearChoices(id) {
   const spot = document.getElementById('wy-' + id);
