@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261226a"
+VERSION = "v20261227a"
 
 app = Flask(__name__)
 
@@ -9682,6 +9682,19 @@ AUTO_WANTED_RETRY_SECONDS = 6 * 3600
 _auto_wanted_lock = threading.Lock()
 
 
+# A channel only the IPTV provider carries (Sky Cinema, for one) has guide rows with NO programme type, so a search for
+# type MV never saw its films (Ace Ventura, Dec 27).  Such a row counts as a film when it is not numbered like an
+# episode and runs at least this long; the Wanted pass still needs its title to match a Wanted film exactly.
+AUTO_WANTED_UNTYPED_MIN_MINUTES = 70
+_GUIDE_MINUTES_SQL = (
+    "(julianday(substr(end_utc,1,4)||'-'||substr(end_utc,5,2)||'-'||substr(end_utc,7,2)||' '||"
+    "substr(end_utc,9,2)||':'||substr(end_utc,11,2)||':'||substr(end_utc,13,2))"
+    " - julianday(substr(start_utc,1,4)||'-'||substr(start_utc,5,2)||'-'||substr(start_utc,7,2)||' '||"
+    "substr(start_utc,9,2)||':'||substr(start_utc,11,2)||':'||substr(start_utc,13,2))) * 1440"
+)
+
+
+
 def _auto_record_wanted_movies(max_new=60):
     """Schedule the next commercial-free airing of every Wanted film that is not in Plex.
 
@@ -9718,8 +9731,10 @@ def _auto_record_wanted_movies(max_new=60):
         conn = sqlite3.connect(guide_db, timeout=10)
         conn.row_factory = sqlite3.Row
         rows = conn.execute('''SELECT title, channel_id, channel_name, start_utc, end_utc, COALESCE(year, '') AS year
-                               FROM guide WHERE prog_type='MV' AND start_utc>? AND start_utc<?
-                               ORDER BY start_utc''', (now_key, until_key)).fetchall()
+                               FROM guide WHERE start_utc>? AND start_utc<?
+                                 AND (prog_type='MV' OR (COALESCE(prog_type,'')='' AND season_num IS NULL AND episode_num IS NULL
+                                      AND (''' + _GUIDE_MINUTES_SQL + ''') >= ?))
+                               ORDER BY start_utc''', (now_key, until_key, AUTO_WANTED_UNTYPED_MIN_MINUTES)).fetchall()
         conn.close()
         plain = lambda text: re.sub(r'\s*\(\d{4}\)\s*$', '', text or '').strip()      # Sky listings end "(2018)"
         by_title = {}
@@ -10180,6 +10195,9 @@ def api_recommendations():
             bare = re.sub(r'\s*\(\d{4}\)\s*$', '', t).strip()
             if bare and bare != t:
                 future_airings.setdefault(bare, []).append(p)       # "Bohemian Rhapsody (2018)" also counts as "Bohemian Rhapsody"
+            folded = 'fold:' + fold_title(bare)                     # "Ace Ventura: Pet Detective" is "Ace Ventura Pet Detective"
+            if folded not in (t, bare):
+                future_airings.setdefault(folded, []).append(p)
 
     plex_titles = _plex_wanted_title_index()
     private_set = _private_titles()
@@ -10195,7 +10213,8 @@ def api_recommendations():
     result = []
     for w in wanted:
         candidates = (future_airings.get(w['title'].lower()) or
-                      future_airings.get(w['normalized_title'].lower() if w['normalized_title'] else '') or [])
+                      future_airings.get(w['normalized_title'].lower() if w['normalized_title'] else '') or
+                      future_airings.get('fold:' + fold_title(re.sub(r'\s*\(\d{4}\)\s*$', '', w['title'] or '').strip())) or [])
         is_series_wanted = w['type'] == 'series'
         wanted_year_now = _clean_year(w['year'])
         if wanted_year_now and not is_series_wanted:
@@ -10411,6 +10430,96 @@ def _queued_bookings_for_title(title):
     except sqlite3.Error:
         return []
     return [r[0] for r in rows]
+
+
+def _imdb_year(text):
+    found = re.search(r'(\d{4})', str(text or ''))
+    return found.group(1) if found else ''
+
+
+def _imdb_review_one(w, key, lookup=None):
+    """Compare one Wanted row with IMDb (through OMDb).  Read-only.
+
+    verdict: ok, title_differs, year_differs (the row has an IMDb id and IMDb says otherwise: fixable),
+    no_id_match (no id saved, but IMDb has this title and year: the id can be filled in), no_id_other (no id and
+    IMDb's answer differs: a person must look), not_found, lookup_failed.  ``fix`` is what would be saved.
+    """
+    lookup = lookup or _omdb_get
+    title = re.sub(r'\s*\(\d{4}\)\s*$', '', str(w.get('title') or '')).strip()
+    year = _clean_year(w.get('year'))
+    imdb_id = str(w.get('imdb_id') or '').strip()
+    kind = 'series' if w.get('type') == 'series' else 'movie'
+    row = {'id': w.get('id'), 'title': title, 'year': year, 'type': kind, 'imdb_id': imdb_id, 'verdict': 'ok',
+           'imdb_title': '', 'imdb_year': '', 'fix': None}
+    try:
+        params = {'i': imdb_id} if imdb_id else dict({'t': title, 'type': kind}, **({'y': year} if year else {}))
+        data = lookup(params, key)
+    except Exception as exc:
+        row.update(verdict='lookup_failed', note=str(exc)[:120])
+        return row
+    if not isinstance(data, dict) or data.get('Response') == 'False':
+        error = str((data or {}).get('Error', '')) if isinstance(data, dict) else ''
+        row.update(verdict='lookup_failed' if 'limit' in error.lower() else 'not_found', note=error[:120])
+        return row
+    found_title = _decode_entities(str(data.get('Title') or ''))
+    found_year = _imdb_year(data.get('Year'))
+    found_id = str(data.get('imdbID') or '')
+    row.update(imdb_title=found_title, imdb_year=found_year)
+    same_title = fold_title(found_title) == fold_title(title)
+    same_year = (not year) or (not found_year) or year == found_year
+    fix = {'title': found_title, 'year': found_year, 'imdb_id': found_id}
+    if imdb_id:
+        if not same_title:
+            row.update(verdict='title_differs', fix=fix)
+        elif not same_year:
+            row.update(verdict='year_differs', fix=fix)
+    elif same_title and same_year:
+        row.update(verdict='no_id_match', fix=fix)
+    else:
+        row.update(verdict='no_id_other')
+    return row
+
+
+def _imdb_review(rows, key, lookup=None):
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda w: _imdb_review_one(w, key, lookup), rows))
+    counts = {}
+    for r in results:
+        counts[r['verdict']] = counts.get(r['verdict'], 0) + 1
+    return results, counts
+
+
+def _apply_imdb_fixes(results):
+    """Save IMDb's title, year and id for the rows whose verdict has a ``fix``.  Returns the rows changed."""
+    changed = []
+    for r in results:
+        fix = r.get('fix')
+        if not fix or not fix.get('title') or not fix.get('year') or not fix.get('imdb_id'):
+            continue
+        norm = fix['title'].lower().replace("'", '').replace('-', ' ')
+        db_run('UPDATE wanted_titles SET title=?, normalized_title=?, year=?, imdb_id=?, updated_at=datetime("now") WHERE id=?',
+               (fix['title'], norm, fix['year'], fix['imdb_id'], r['id']))
+        changed.append({'id': r['id'], 'was': f"{r['title']} ({r['year']})", 'now': f"{fix['title']} ({fix['year']})"})
+    return changed
+
+
+@app.route('/epg-web/api/wanted/imdb-review', methods=['GET', 'POST'])
+def api_wanted_imdb_review():
+    """Check every Wanted title against IMDb.  GET only reports; POST {"apply": true} saves IMDb's title, year and id
+    for rows that have an IMDb id IMDb disagrees with, and fills in a missing id when IMDb has that title and year."""
+    key = str(load_config().get('omdb_key', '') or '')
+    if not key:
+        return jsonify({'error': 'No OMDb key is set in the dashboard, so titles cannot be checked against IMDb.'}), 400
+    rows = db_rows('SELECT * FROM wanted_titles ORDER BY title')
+    results, counts = _imdb_review(rows, key)
+    body = {'checked': len(results), 'counts': counts,
+            'problems': [r for r in results if r['verdict'] != 'ok'],
+            'omdb_used_today': _omdb_budget.get('used', 0), 'omdb_daily_budget': OMDB_DAILY_BUDGET}
+    if request.method == 'POST' and (request.get_json(silent=True) or {}).get('apply'):
+        body['changed'] = _apply_imdb_fixes(results)
+    return jsonify(body)
+
 
 
 @app.route('/epg-web/api/wanted', methods=['POST'])
@@ -15547,8 +15656,10 @@ tr:hover td{background:#141414;}
     <button class="btn btn-ghost btn-sm" onclick="loadRecs()">Refresh</button>
     <label style="font-size:12px;color:#cbd5e1;white-space:nowrap;cursor:pointer;" title="Films not in Plex that have no airing in the guide (or only on channels with ads)"><input id="wanted-noair" type="checkbox" onchange="wantedNoAiringChanged()"> Films with no airings</label>
     <button class="btn btn-ghost btn-sm" onclick="downloadWantedNoAiring()" title="Download those films as a spreadsheet (CSV), for deciding what to buy on disc">⬇ Download list</button>
+    <button class="btn btn-ghost btn-sm" onclick="reviewWantedTitles(false)" title="Check every Wanted title and year against IMDb, so a wrong spelling or year cannot hide an airing. Changes nothing until you press Fix.">🔎 Check titles against IMDb</button>
     <span style="color:#94a3b8;font-size:12px;">EPG Manager watches the guide for what you add. The Age column shows how long each title has been waiting.</span>
   </div>
+  <div class="card" id="wanted-review" style="display:none;margin-bottom:12px;"></div>
   <div class="card" id="finder-card" style="margin-bottom:12px;">
     <h2 style="margin:0 0 8px;">🎬 Find films</h2>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
@@ -20016,6 +20127,54 @@ function downloadWantedNoAiring() {
   document.body.appendChild(a);
   a.click();
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+}
+async function reviewWantedTitles(apply) {
+  const box = document.getElementById('wanted-review');
+  box.style.display = 'block';
+  box.innerHTML = '<span style="color:#94a3b8">Checking every Wanted title against IMDb. This can take a minute.</span>';
+  const labels = {
+    title_differs: 'IMDb names it differently',
+    year_differs: 'IMDb has a different year',
+    no_id_match: 'No IMDb id saved (IMDb has this film: the id can be filled in)',
+    no_id_other: 'No IMDb id saved, and IMDb does not agree: check by hand',
+    not_found: 'IMDb could not find it',
+    lookup_failed: 'Could not check (OMDb limit or error)'
+  };
+  try {
+    const r = await fetch('/epg-web/api/wanted/imdb-review', apply
+      ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({apply: true})} : undefined);
+    const d = await r.json();
+    if (d.error) { box.innerHTML = '<span style="color:#f87171">' + esc(d.error) + '</span>'; return; }
+    const fixable = d.problems.filter(p => p.fix).length;
+    let html = '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">'
+      + '<h2 style="margin:0;">🔎 Wanted titles checked against IMDb</h2>'
+      + '<button class="btn btn-ghost btn-sm" onclick="document.getElementById(' + "'wanted-review'" + ').style.display=' + "'none'" + '">Close</button></div>'
+      + '<div style="margin:8px 0;color:#cbd5e1;">' + d.checked + ' titles checked: ' + (d.checked - d.problems.length) + ' match IMDb, '
+      + d.problems.length + ' need a look. OMDb requests used today: ' + d.omdb_used_today + ' of ' + d.omdb_daily_budget + '.</div>';
+    if (d.changed) {
+      html += '<div style="color:#86efac;margin-bottom:8px;">Saved ' + d.changed.length + ' change(s): '
+        + d.changed.map(c => esc(c.was) + ' to ' + esc(c.now)).join('; ') + '</div>';
+    }
+    if (d.problems.length) {
+      html += '<table style="width:100%;border-collapse:collapse;font-size:13px;"><tr style="color:#94a3b8;text-align:left;">'
+        + '<th style="padding:4px 8px;">On Wanted</th><th style="padding:4px 8px;">IMDb says</th><th style="padding:4px 8px;">What is wrong</th></tr>'
+        + d.problems.map(p => '<tr style="border-top:1px solid #1e293b;"><td style="padding:5px 8px;">' + esc(p.title) + ' (' + esc(p.year || 'no year') + ')</td>'
+          + '<td style="padding:5px 8px;">' + (p.imdb_title ? esc(p.imdb_title) + ' (' + esc(p.imdb_year) + ')' : '-') + '</td>'
+          + '<td style="padding:5px 8px;color:#fcd34d;">' + esc(labels[p.verdict] || p.verdict) + '</td></tr>').join('')
+        + '</table>';
+      if (fixable && !apply) {
+        html += '<div style="margin-top:10px;"><button class="btn btn-primary btn-sm" onclick="reviewWantedTitles(true)">Fix the '
+          + fixable + ' that can be fixed (saves IMDb title, year and id)</button> '
+          + '<span style="color:#94a3b8;font-size:12px;">Nothing else is touched. The rest need your eyes.</span></div>';
+      }
+    } else {
+      html += '<div style="color:#86efac;">Every Wanted title matches IMDb.</div>';
+    }
+    box.innerHTML = html;
+    if (apply) loadRecs();
+  } catch (e) {
+    box.innerHTML = '<span style="color:#f87171">Could not check: ' + esc(String(e)) + '</span>';
+  }
 }
 function renderWantedTable() {
   const allRecs = window._wantedData || [];
