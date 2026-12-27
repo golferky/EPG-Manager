@@ -2423,12 +2423,12 @@ class UpgradeYearGateTests(unittest.TestCase):
 
 
 class RecommendationAiringYearTests(unittest.TestCase):
-    def _recs(self, wanted_year, airings):
-        wanted = [{"id": 1, "title": "Employee of the Month", "normalized_title": "employee of the month",
+    def _recs(self, wanted_year, airings, wanted_title="Employee of the Month", guide_title="Employee of the Month"):
+        wanted = [{"id": 1, "title": wanted_title, "normalized_title": wanted_title.lower(),
                    "year": wanted_year, "type": "movie", "status": "wanted", "notes": "", "source": "imdb",
                    "imdb_id": "", "updated_at": ""}]
         far = time.time() + 86400
-        progs = [dict(title="Employee of the Month", channel_id="c", stop_ts=far + 7200, start_ts=far + shift,
+        progs = [dict(title=guide_title, channel_id="c", stop_ts=far + 7200, start_ts=far + shift,
                       channel="HBO", start_fmt="", **extra) for shift, extra in airings]
         index = {"movies": set(), "movie_versions": set(), "unyearred_movies": set(), "shows": set(),
                  "movie_counts": {}, "show_versions": set(), "unyearred_shows": set()}
@@ -2447,6 +2447,12 @@ class RecommendationAiringYearTests(unittest.TestCase):
 
     def test_an_airing_with_no_year_is_still_offered(self):
         airing = self._recs("2004", [(0, {"year": ""})])
+        self.assertIsNotNone(airing)
+
+    def test_punctuation_in_the_title_does_not_hide_an_airing(self):
+        # Wanted "Ace Ventura Pet Detective" and the guide's "Ace Ventura: Pet Detective" are the same film.
+        airing = self._recs("1994", [(0, {"year": ""})], wanted_title="Ace Ventura Pet Detective",
+                            guide_title="Ace Ventura: Pet Detective")
         self.assertIsNotNone(airing)
 
 
@@ -3509,12 +3515,12 @@ class AutoRecordWantedTests(unittest.TestCase):
         self.conn.close()
         self.tmp.cleanup()
 
-    def _airing(self, title, year, channel="HBO", shift=0, channel_id=None):
+    def _airing(self, title, year, channel="HBO", shift=0, channel_id=None, prog_type="MV", seconds=6000, episode=None):
         start = time.strftime("%Y%m%d%H%M%S", time.gmtime(self.base + shift))
-        end = time.strftime("%Y%m%d%H%M%S", time.gmtime(self.base + shift + 6000))
-        self.conn.execute("INSERT INTO guide(title, channel_id, channel_name, start_utc, end_utc, desc, category, prog_type, year) "
-                          "VALUES (?,?,?,?,?,?,?,?,?)",
-                          (title, channel_id or f"aw-{channel}-{shift}", channel, start, end, "", "", "MV", year))
+        end = time.strftime("%Y%m%d%H%M%S", time.gmtime(self.base + shift + seconds))
+        self.conn.execute("INSERT INTO guide(title, channel_id, channel_name, start_utc, end_utc, desc, category, prog_type, year, "
+                          "episode_num) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                          (title, channel_id or f"aw-{channel}-{shift}", channel, start, end, "", "", prog_type, year, episode))
         self.conn.commit()
 
     def _wanted(self, title, year, kind="movie"):
@@ -3545,6 +3551,18 @@ class AutoRecordWantedTests(unittest.TestCase):
         summary = self._run([self._wanted("Auto Film", "2004")])
         self.assertEqual(self._recorded_titles(), ["Auto Film"])
         self.assertIn("Auto Film (2004) on HBO", summary["scheduled"][0])
+
+    def test_a_provider_only_listing_with_no_type_is_found(self):
+        # Sky Cinema's VIP feed has no Schedules Direct row, so its films carry no MV type (Ace Ventura, Dec 27).
+        self._airing("Ace Ventura: Pet Detective", "", "SKY CINEMA COMEDY | VIP", prog_type="")
+        self._run([self._wanted("Ace Ventura Pet Detective", "1994")])
+        self.assertEqual(self._recorded_titles(), ["Ace Ventura: Pet Detective"])
+
+    def test_a_short_or_numbered_untyped_listing_is_not_taken_for_a_film(self):
+        self._airing("Short Film", "", "HBO", prog_type="", seconds=1800)
+        self._airing("Show Film", "", "HBO", prog_type="", shift=10000, episode=4)
+        self._run([self._wanted("Short Film", "2004"), self._wanted("Show Film", "2004")])
+        self.assertEqual(self._recorded_titles(), [])
 
     def test_a_film_already_in_plex_is_not_recorded_again(self):
         self._airing("Owned Film", "2004", "HBO")
@@ -9812,3 +9830,110 @@ class VodForeignCategoryTests(unittest.TestCase):
         self.assertNotIn("Forastera", titles)
         self.assertIn("Heat", titles)
         self.assertEqual(cats_out, ["1"])
+
+
+class WantedImdbReviewTests(unittest.TestCase):
+    def _row(self, title, year, imdb_id="", kind="movie", row_id=1):
+        return {"id": row_id, "title": title, "year": year, "imdb_id": imdb_id, "type": kind}
+
+    def _one(self, row, answer):
+        return server._imdb_review_one(row, "k", lookup=lambda params, key: answer)
+
+    def test_punctuation_alone_is_not_a_mismatch(self):
+        r = self._one(self._row("Ace Ventura Pet Detective", "1994", "tt0109040"),
+                      {"Response": "True", "Title": "Ace Ventura: Pet Detective", "Year": "1994", "imdbID": "tt0109040"})
+        self.assertEqual(r["verdict"], "ok")
+
+    def test_a_different_name_for_the_same_id_is_fixable(self):
+        r = self._one(self._row("Mission Impossible 2", "2000", "tt0120755"),
+                      {"Response": "True", "Title": "Mission: Impossible II", "Year": "2000", "imdbID": "tt0120755"})
+        self.assertEqual(r["verdict"], "title_differs")
+        self.assertEqual(r["fix"]["title"], "Mission: Impossible II")
+
+    def test_a_different_year_for_the_same_id_is_fixable(self):
+        r = self._one(self._row("Death Wish", "1974", "tt0210945"),
+                      {"Response": "True", "Title": "Death Wish", "Year": "2018", "imdbID": "tt0210945"})
+        self.assertEqual((r["verdict"], r["fix"]["year"]), ("year_differs", "2018"))
+
+    def test_a_missing_id_is_filled_only_when_title_and_year_agree(self):
+        good = self._one(self._row("Heat", "1995"), {"Response": "True", "Title": "Heat", "Year": "1995", "imdbID": "tt0113277"})
+        other = self._one(self._row("Heat", "1995"), {"Response": "True", "Title": "Heat", "Year": "1986", "imdbID": "tt0091251"})
+        self.assertEqual((good["verdict"], good["fix"]["imdb_id"]), ("no_id_match", "tt0113277"))
+        self.assertEqual((other["verdict"], other["fix"]), ("no_id_other", None))
+
+    def test_not_found_and_limit(self):
+        self.assertEqual(self._one(self._row("Zzz", "2000"), {"Response": "False", "Error": "Movie not found!"})["verdict"], "not_found")
+        self.assertEqual(self._one(self._row("Zzz", "2000"), {"Response": "False", "Error": "Request limit reached!"})["verdict"], "lookup_failed")
+
+    def test_apply_saves_only_rows_with_a_fix(self):
+        results = [self._one(self._row("Mission Impossible 2", "2000", "tt0120755", row_id=7),
+                             {"Response": "True", "Title": "Mission: Impossible II", "Year": "2000", "imdbID": "tt0120755"}),
+                   self._one(self._row("Heat", "1995", row_id=8), {"Response": "True", "Title": "Heat", "Year": "1986", "imdbID": "x"})]
+        calls = []
+        with mock.patch.object(server, "db_run", side_effect=lambda sql, params=(): calls.append(params) or True):
+            changed = server._apply_imdb_fixes(results)
+        self.assertEqual([c["id"] for c in changed], [7])
+        self.assertEqual(calls[0][0], "Mission: Impossible II")
+        self.assertEqual(calls[0][-1], 7)
+
+    def test_the_endpoint_reports_without_changing_anything(self):
+        rows = [self._row("Heat", "1995", "tt0113277")]
+        with mock.patch.object(server, "load_config", return_value={"omdb_key": "k"}), \
+             mock.patch.object(server, "db_rows", return_value=rows), \
+             mock.patch.object(server, "_omdb_get", return_value={"Response": "True", "Title": "Heat", "Year": "1995", "imdbID": "tt0113277"}), \
+             mock.patch.object(server, "db_run") as run:
+            data = server.app.test_client().get("/epg-web/api/wanted/imdb-review").get_json()
+        self.assertEqual((data["checked"], data["problems"]), (1, []))
+        run.assert_not_called()
+
+    def test_the_button_and_panel_are_on_the_page(self):
+        self.assertIn("reviewWantedTitles", server.HTML)
+        self.assertIn('id="wanted-review"', server.HTML)
+
+
+class WantedDuplicateTests(unittest.TestCase):
+    def _w(self, row_id, title, year, imdb_id="", kind="movie"):
+        return {"id": row_id, "title": title, "year": year, "imdb_id": imdb_id, "type": kind, "created_at": "2026-11-14 10:00:00"}
+
+    def test_same_id_or_same_title_and_year_is_a_duplicate(self):
+        rows = [self._w(1, "Ace Ventura: Pet Detective", "1994", "tt0109040")]
+        find = server._find_wanted_duplicate
+        self.assertEqual(find("Ace Ventura Pet Detective", "1994", "", "movie", rows)["id"], 1)
+        self.assertEqual(find("Something else", "1994", "tt0109040", "movie", rows)["id"], 1)
+        self.assertEqual(find("ace ventura - pet detective (1994)", "1994", "", "movie", rows)["id"], 1)
+
+    def test_another_year_other_id_or_other_type_is_not(self):
+        rows = [self._w(1, "Crash", "2004", "tt0375679")]
+        find = server._find_wanted_duplicate
+        self.assertIsNone(find("Crash", "1996", "", "movie", rows))
+        self.assertIsNone(find("Crash", "2004", "tt9999999", "movie", rows))
+        self.assertIsNone(find("Crash", "2004", "", "series", rows))
+
+    def test_adding_a_title_already_there_adds_nothing_and_says_so(self):
+        rows = [self._w(5, "Ace Ventura: Pet Detective", "1994", "")]
+        with mock.patch.object(server, "db_rows", return_value=rows), \
+             mock.patch.object(server, "db_run", return_value=True) as run, \
+             mock.patch.object(server, "_start_auto_wanted_pass"):
+            data = server.app.test_client().post("/epg-web/api/wanted", json={
+                "action": "add", "title": "Ace Ventura Pet Detective", "year": "1994", "imdb_id": "tt0109040", "type": "movie"}).get_json()
+        self.assertTrue(data["already"])
+        self.assertIn("already on Wanted", data["message"])
+        sqls = [c.args[0] for c in run.call_args_list]
+        self.assertFalse(any("INSERT" in q for q in sqls))
+        self.assertTrue(any("UPDATE wanted_titles SET imdb_id" in q for q in sqls))   # the missing id is filled in
+
+    def test_a_new_title_is_added(self):
+        with mock.patch.object(server, "db_rows", return_value=[]), \
+             mock.patch.object(server, "db_run", return_value=True) as run, \
+             mock.patch.object(server, "_start_auto_wanted_pass"):
+            data = server.app.test_client().post("/epg-web/api/wanted", json={
+                "action": "add", "title": "Heat", "year": "1995", "type": "movie"}).get_json()
+        self.assertEqual(data, {"ok": True})
+        self.assertTrue(any("INSERT" in c.args[0] for c in run.call_args_list))
+
+    def test_duplicate_groups_join_an_id_row_and_a_no_id_row(self):
+        rows = [self._w(1, "Heat", "1995", "tt0113277"), self._w(2, "Heat", "1995", ""),
+                self._w(3, "Mission Impossible 2", "2000", "tt0120755"), self._w(4, "Mission: Impossible II", "2000", "tt0120755"),
+                self._w(5, "Crash", "2004", "tt0375679"), self._w(6, "Crash", "1996", "tt0115964")]
+        groups = server._wanted_duplicate_groups(rows)
+        self.assertEqual(sorted(sorted(m["id"] for m in g) for g in groups), [[1, 2], [3, 4]])
