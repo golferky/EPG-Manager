@@ -31,7 +31,7 @@ def _build_version():
 
 # Shown in the dashboard header.  Bump it with every change: "v" + the date + a letter
 # (a, b, c ...) for the change that day; the letter starts again at "a" on a new day.
-VERSION = "v20261227b"
+VERSION = "v20261227c"
 
 app = Flask(__name__)
 
@@ -10494,7 +10494,7 @@ def _imdb_year(text):
     return found.group(1) if found else ''
 
 
-def _imdb_review_one(w, key, lookup=None):
+def _imdb_review_one(w, key, lookup=None, year_slack=0):
     """Compare one Wanted row with IMDb (through OMDb).  Read-only.
 
     verdict: ok, title_differs, year_differs (the row has an IMDb id and IMDb says otherwise: fixable),
@@ -10523,7 +10523,7 @@ def _imdb_review_one(w, key, lookup=None):
     found_id = str(data.get('imdbID') or '')
     row.update(imdb_title=found_title, imdb_year=found_year)
     same_title = fold_title(found_title) == fold_title(title)
-    same_year = (not year) or (not found_year) or year == found_year
+    same_year = (not year) or (not found_year) or abs(int(year) - int(found_year)) <= year_slack
     fix = {'title': found_title, 'year': found_year, 'imdb_id': found_id}
     if imdb_id:
         if not same_title:
@@ -10537,10 +10537,49 @@ def _imdb_review_one(w, key, lookup=None):
     return row
 
 
-def _imdb_review(rows, key, lookup=None):
+def _tmdb_imdb_lookup(cfg):
+    """A lookup for _imdb_review_one that asks TMDb (no daily cap, unlike OMDb's shared budget) and answers in
+    OMDb's shape: Title, Year, imdbID, or Response False with an Error."""
+    def pick(results, title, year, date_key):
+        for hit in results:
+            if fold_title(hit.get('title') or hit.get('name') or '') == fold_title(title) and (
+                    not year or str(hit.get(date_key) or '')[:4] == year):
+                return hit
+        return results[0] if results else None
+
+    def lookup(params, _key):
+        kind = 'tv' if params.get('type') == 'series' else 'movie'
+        date_key = 'first_air_date' if kind == 'tv' else 'release_date'
+        imdb_id = params.get('i')
+        if imdb_id:
+            data = _tmdb_json('find/' + imdb_id, cfg, external_source='imdb_id')
+            if not data:
+                return {'Response': 'False', 'Error': 'TMDb did not answer (limit or error)'}
+            hits = data.get('tv_results' if kind == 'tv' else 'movie_results') or []
+            hit = hits[0] if hits else None
+            if not hit:
+                return {'Response': 'False', 'Error': 'Not found'}
+            found_id = imdb_id
+        else:
+            year = str(params.get('y') or '')
+            extra = {'first_air_date_year': year} if (kind == 'tv' and year) else ({'year': year} if year else {})
+            data = _tmdb_json('search/' + kind, cfg, query=params.get('t') or '', **extra)
+            if not data:
+                return {'Response': 'False', 'Error': 'TMDb did not answer (limit or error)'}
+            hit = pick(data.get('results') or [], params.get('t') or '', year, date_key)
+            if not hit:
+                return {'Response': 'False', 'Error': 'Not found'}
+            ext = _tmdb_json('%s/%s/external_ids' % (kind, hit.get('id')), cfg)
+            found_id = str(ext.get('imdb_id') or '')
+        return {'Response': 'True', 'Title': hit.get('title') or hit.get('name') or '',
+                'Year': str(hit.get(date_key) or '')[:4], 'imdbID': found_id}
+    return lookup
+
+
+def _imdb_review(rows, key, lookup=None, year_slack=0):
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(lambda w: _imdb_review_one(w, key, lookup), rows))
+        results = list(pool.map(lambda w: _imdb_review_one(w, key, lookup, year_slack), rows))
     counts = {}
     for r in results:
         counts[r['verdict']] = counts.get(r['verdict'], 0) + 1
@@ -10565,12 +10604,20 @@ def _apply_imdb_fixes(results):
 def api_wanted_imdb_review():
     """Check every Wanted title against IMDb.  GET only reports; POST {"apply": true} saves IMDb's title, year and id
     for rows that have an IMDb id IMDb disagrees with, and fills in a missing id when IMDb has that title and year."""
-    key = str(load_config().get('omdb_key', '') or '')
-    if not key:
-        return jsonify({'error': 'No OMDb key is set in the dashboard, so titles cannot be checked against IMDb.'}), 400
+    cfg = load_config()
+    key = str(cfg.get('omdb_key', '') or '')
+    # TMDb has no daily cap and the OMDb budget is shared with the episode fetcher (it was used up on Dec 27, so
+    # every row came back "could not check"); TMDb is asked first, OMDb only when there is no TMDb key.
+    use_tmdb = bool(cfg.get('tmdb_key'))
+    if not key and not use_tmdb:
+        return jsonify({'error': 'No TMDb or OMDb key is set in the dashboard, so titles cannot be checked against IMDb.'}), 400
     rows = db_rows('SELECT * FROM wanted_titles ORDER BY title')
-    results, counts = _imdb_review(rows, key)
-    body = {'checked': len(results), 'counts': counts,
+    if use_tmdb:
+        # TMDb's release year and IMDb's differ by one now and then (festival premieres), so one year apart is fine.
+        results, counts = _imdb_review(rows, key, _tmdb_imdb_lookup(cfg), year_slack=1)
+    else:
+        results, counts = _imdb_review(rows, key)
+    body = {'checked': len(results), 'counts': counts, 'source': 'TMDb' if use_tmdb else 'OMDb',
             'problems': [r for r in results if r['verdict'] != 'ok'],
             'duplicates': _wanted_duplicate_groups(rows),
             'omdb_used_today': _omdb_budget.get('used', 0), 'omdb_daily_budget': OMDB_DAILY_BUDGET}
@@ -20216,7 +20263,7 @@ async function reviewWantedTitles(apply) {
       + '<h2 style="margin:0;">🔎 Wanted titles checked against IMDb</h2>'
       + '<button class="btn btn-ghost btn-sm" onclick="document.getElementById(' + "'wanted-review'" + ').style.display=' + "'none'" + '">Close</button></div>'
       + '<div style="margin:8px 0;color:#cbd5e1;">' + d.checked + ' titles checked: ' + (d.checked - d.problems.length) + ' match IMDb, '
-      + d.problems.length + ' need a look. OMDb requests used today: ' + d.omdb_used_today + ' of ' + d.omdb_daily_budget + '.</div>';
+      + d.problems.length + ' need a look. ' + (d.source === 'TMDb' ? 'Checked with TMDb (matched by IMDb id).' : 'OMDb requests used today: ' + d.omdb_used_today + ' of ' + d.omdb_daily_budget + '.') + '</div>';
     if (d.changed) {
       html += '<div style="color:#86efac;margin-bottom:8px;">Saved ' + d.changed.length + ' change(s): '
         + d.changed.map(c => esc(c.was) + ' to ' + esc(c.now)).join('; ') + '</div>';
