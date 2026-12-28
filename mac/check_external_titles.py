@@ -28,6 +28,8 @@ same film, and when a file has no sound.
     python3 ~/EPG-Manager/mac/check_external_titles.py "/Volumes/DRIVE/Folder" --fix-lengths    remux clean files with a broken clock (the .ts length
                                                                                           reads 1000+ minutes) into a .remux folder beside them,
                                                                                           to find their real length and name the film
+    --name "Gravity=Gravity (2013)"                   name a film the script could not identify (repeat for each file); the year is
+                                                                                          checked against the file's length, so a wrong year shows up as short
     python3 ~/EPG-Manager/mac/check_external_titles.py "/Volumes/DRIVE/Folder" --add-to-plex   --fix-lengths, then put the clean, complete films Plex
                                                                                           lacks into Plex (type ADD); see below
 
@@ -75,8 +77,36 @@ GROUPS = [
 ]
 
 
+NAME_OVERRIDES = []      # [(part of a file name, title, year)] from --name; the longest matching part wins
+
+
+def parse_names(items):
+    """--name "Gravity=Gravity (2013)" entries as (part of the file name in lower case, title, year)."""
+    out = []
+    for item in items or []:
+        part, _eq, wanted = item.partition('=')
+        found = re.match(r'^(.*?)\s*\(((?:19|20)\d{2})\)\s*$', wanted.strip())
+        if not part.strip() or not _eq or not found or not found.group(1):
+            raise ValueError(f'--name needs the form "part of file name=Film Title (Year)": {item}')
+        out.append((part.strip().lower(), found.group(1).strip(), found.group(2)))
+    return out
+
+
+def named_by_user(filename):
+    """(title, year) given with --name for this file, or None."""
+    low = os.path.basename(filename).lower()
+    hits = [o for o in NAME_OVERRIDES if o[0] in low]
+    if not hits:
+        return None
+    best = max(hits, key=lambda o: len(o[0]))
+    return best[1], best[2]
+
+
 def guess_title(filename):
     """(title, year) guessed from a file name; year is '' when the name has none."""
+    given = named_by_user(filename)
+    if given:
+        return given
     stem = os.path.splitext(os.path.basename(filename))[0]
     stem = re.sub(r'\s+-\s+\d{4}-\d{2}-\d{2}.*$', '', stem)          # the recorder's "- 2026-12-01_2000" tail
     stem = re.sub(r'[ _.-]+(?:19|20)\d{6}[ _.-]+\d{4,6}$', '', stem)    # the older "_20260118_230500" tail
@@ -193,6 +223,8 @@ def examine(path, movies_dir, tv_dir, server, ffprobe, ffmpeg, cache, max_errors
     saved = cache.get(path)
     if saved and saved.get('fingerprint') == finger and saved.get('errors') is not None:
         facts, errors, ident = dict(saved['facts']), saved['errors'], saved.get('ident')
+        if named_by_user(name):
+            ident = None         # a name you gave with --name wins over an earlier guess
     else:
         facts = triage.probe(path, ffprobe)
         errors = review.count_decode_errors(path, ffmpeg) if facts['video'] else None
@@ -528,7 +560,14 @@ def main(argv=None):
                         help='remux clean files whose clock is broken (into a .remux folder beside them) to measure their real length')
     parser.add_argument('--add-to-plex', action='store_true',
                         help='after --fix-lengths, put the clean complete films Plex lacks into Plex (asks you to type ADD)')
+    parser.add_argument('--name', action='append', default=[], metavar='"PART=Title (Year)"',
+                        help='name a film the script could not: part of its file name, =, the title and year; repeat for each file')
     args = parser.parse_args(argv)
+    try:
+        NAME_OVERRIDES[:] = parse_names(args.name)
+    except ValueError as exc:
+        print(exc)
+        return 1
     if not args.folder:
         print('A Finder window is opening: click through to the folder with the films, then press Choose ...')
         args.folder = choose_folder()

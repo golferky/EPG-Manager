@@ -280,3 +280,18 @@ class AddMaxErrors(unittest.TestCase):
         adds, skipped = ext.plan_additions(rows, max_errors=5)
         self.assertEqual([r['title'] for r, how in adds], ['A'])
         self.assertEqual([r['title'] for r, why in skipped], ['B'])
+
+
+class NameOverrides(unittest.TestCase):
+    def tearDown(self):
+        ext.NAME_OVERRIDES[:] = []
+
+    def test_parse_and_longest_match_wins(self):
+        ext.NAME_OVERRIDES[:] = ext.parse_names(['Swingers=Swingers (1996)', 'Swingers_20251223=Swingers (1996)', 'Gravity=Gravity (2013)'])
+        self.assertEqual(ext.guess_title('Gravity_20251222_202500.ts'), ('Gravity', '2013'))
+        self.assertEqual(ext.guess_title('Elf_20251224_033000.ts'), ('Elf', ''))
+
+    def test_bad_form_is_refused(self):
+        for bad in ('Gravity', 'Gravity=Gravity', '=Gravity (2013)'):
+            with self.assertRaises(ValueError):
+                ext.parse_names([bad])
