@@ -202,9 +202,11 @@ class PlanAdditions(unittest.TestCase):
                     minutes=191.0, runtime=187, name='k.ts', path='/d/k.ts')
         similar = film(in_plex=True, plex_minutes=108, plex_folder='Alfie (1966)')
         damaged = film(title='Heat', year='1995', in_plex=True, plex_minutes=170, plex_errors=300, name='h.ts', path='/d/h.ts')
-        adds, skipped = ext.plan_additions([short, similar, damaged])
+        padded = film(title='Jurassic Park III', year='2001', in_plex=True, plex_minutes=96, minutes=111.0, runtime=92,
+                      name='j.ts', path='/d/j.ts')            # a padded recording is not an upgrade over a whole Plex copy
+        adds, skipped = ext.plan_additions([short, similar, damaged, padded])
         self.assertEqual(sorted((r['title'], how) for r, how in adds), [('Heat', 'replace'), ('King Kong', 'replace')])
-        self.assertEqual(skipped[0][0]['title'], 'Alfie')
+        self.assertEqual(sorted(r['title'] for r, why in skipped), ['Alfie', 'Jurassic Park III'])
 
 
 class AddToPlex(unittest.TestCase):
