@@ -271,3 +271,12 @@ class AddToPlex(unittest.TestCase):
             n = ext.add_to_plex([(film(path=src), 'add')], movies, 'f', 'p', os.path.join(d, 'l'), input_fn=lambda p: 'ADD',
                                 free=lambda p: 1, say=lambda *a: None)
             self.assertEqual(n, 0)
+
+
+class AddMaxErrors(unittest.TestCase):
+    def test_minor_errors_are_added_only_up_to_the_limit(self):
+        rows = [film(name='a.ts', path='/d/a.ts', title='A', errors=3), film(name='b.ts', path='/d/b.ts', title='B', errors=9)]
+        self.assertEqual(ext.plan_additions(rows)[0], [])
+        adds, skipped = ext.plan_additions(rows, max_errors=5)
+        self.assertEqual([r['title'] for r, how in adds], ['A'])
+        self.assertEqual([r['title'] for r, why in skipped], ['B'])
