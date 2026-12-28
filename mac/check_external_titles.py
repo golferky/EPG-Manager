@@ -31,7 +31,7 @@ same film, and when a file has no sound.
     python3 ~/EPG-Manager/mac/check_external_titles.py "/Volumes/DRIVE/Folder" --add-to-plex   --fix-lengths, then put the clean, complete films Plex
                                                                                           lacks into Plex (type ADD); see below
 
---add-to-plex: only films that decode with 0 errors, run nearly the whole film and have a known year.  Each is made
+--add-to-plex: only films that decode with 0 errors (or up to --add-max-errors N minor ones), run nearly the whole film and have a known year.  Each is made
 into an .mp4 (no re-encoding), decoded again, copied to Movies/<Title (Year)>/<Title (Year)>.mp4 and checked.  Plex's
 own copy is replaced only when it is under 90% of the film's running time or damaged: the old file is moved to
 'Movies Replaced' beside Movies, never deleted.  The drive files are never touched.  One file per film.
@@ -374,14 +374,14 @@ def fix_lengths(rows, server, movies_dir, ffmpeg, ffprobe, max_errors, remux=rem
     return changed
 
 
-def plan_additions(rows):
+def plan_additions(rows, max_errors=0):
     """(adds, skipped): the clean, complete, identified films that Plex lacks (or holds only a cut-short or damaged
     copy of).  One file per film; each entry is (row, 'add' or 'replace').  ``skipped`` is a list of (row, why)."""
     adds, skipped, chosen = [], [], {}
     candidates = [r for r in rows if r['verdict'] == 'complete']
     for row in candidates:
-        if row.get('errors') != 0:
-            skipped.append((row, f"{row.get('errors')} minor decode error(s): decide by eye (nothing here adds a file with errors)"))
+        if row.get('errors') is None or row['errors'] > max_errors:
+            skipped.append((row, f"{row.get('errors')} decode error(s), more than the {max_errors} allowed: decide by eye"))
         elif not (row.get('title') and row.get('year')):
             skipped.append((row, 'no year known'))
         else:
@@ -415,7 +415,7 @@ def _same_name_free(folder, name):
 
 
 def add_to_plex(adds, movies_dir, ffmpeg, ffprobe, log_path, input_fn=input, remux=remux_copy, probe=triage.probe,
-                count_errors=review.count_decode_errors, say=print, free=lambda path: shutil.disk_usage(path).free):
+                count_errors=review.count_decode_errors, say=print, max_errors=0, free=lambda path: shutil.disk_usage(path).free):
     """Show the list, ask for a typed ADD, then put each film into Plex as Movies/<Title (Year)>/<Title (Year)>.mp4:
     an .mp4 is made without re-encoding, decoded (it must show 0 errors and be nearly the whole film), copied and
     checked.  A cut-short or damaged Plex copy is moved to 'Movies Replaced' beside Movies, never deleted.  The drive
@@ -427,7 +427,8 @@ def add_to_plex(adds, movies_dir, ffmpeg, ffprobe, log_path, input_fn=input, rem
     say(f'\nThese {len(adds)} film(s) would go into Plex ({tidy.size_text(total)}):')
     for row, how in adds:
         said = f"replaces Plex's {row['plex_minutes']:.0f} min copy" if how == 'replace' else 'new'
-        say(f"  {row['title']} ({row['year']})  {row['minutes']:.0f} of {row['runtime']} min, no errors   [{said}]   {row['name']}")
+        flaws = f"{row['errors']} minor error(s)" if row.get('errors') else 'no errors'
+        say(f"  {row['title']} ({row['year']})  {row['minutes']:.0f} of {row['runtime']} min, {flaws}   [{said}]   {row['name']}")
     if free(movies_dir) < total * 1.02:
         say(f'\nPlex does not have room for {tidy.size_text(total)}.  Nothing was added.')
         return 0
@@ -449,7 +450,7 @@ def add_to_plex(adds, movies_dir, ffmpeg, ffprobe, log_path, input_fn=input, rem
             made = True
             errors = count_errors(source, ffmpeg)
             length = probe(source, ffprobe).get('minutes') or 0
-            if errors != 0 or length < NEARLY_WHOLE * row['runtime']:
+            if errors is None or errors > max_errors or length < NEARLY_WHOLE * row['runtime']:
                 say(f'  {label}: the .mp4 showed {errors} error(s) and {length:.0f} min; not added')
                 continue
         folder_name = row.get('plex_folder') if how == 'replace' and row.get('plex_folder') else None
@@ -521,6 +522,8 @@ def main(argv=None):
     parser.add_argument('--delete', action='store_true', help='delete damaged copies (once on Wanted) and copies Plex has')
     parser.add_argument('--delete-in-plex', action='store_true',
                         help='delete ONLY the copies Plex already has well; touches nothing else and does not use Wanted')
+    parser.add_argument('--add-max-errors', type=int, default=0, metavar='N',
+                        help='with --add-to-plex: also add films showing up to N minor decode errors (default 0)')
     parser.add_argument('--fix-lengths', action='store_true',
                         help='remux clean files whose clock is broken (into a .remux folder beside them) to measure their real length')
     parser.add_argument('--add-to-plex', action='store_true',
@@ -561,10 +564,10 @@ def main(argv=None):
             print(f"  {row['name']}: {row['minutes']:.0f} min now ({was} -> {row['verdict']}): {row['text']}")
         triage.save_cache(cache_path, cache)
     if args.add_to_plex:
-        adds, skipped = plan_additions(rows)
+        adds, skipped = plan_additions(rows, args.add_max_errors)
         for row, why in skipped:
             print(f"  Not added: {row['name']}: {why}")
-        add_to_plex(adds, movies_dir, ffmpeg, ffprobe, os.path.join(config_dir, 'external_titles_added.log'))
+        add_to_plex(adds, movies_dir, ffmpeg, ffprobe, os.path.join(config_dir, 'external_titles_added.log'), max_errors=args.add_max_errors)
         return 0
     on_wanted = set()
     if args.apply or args.delete:
