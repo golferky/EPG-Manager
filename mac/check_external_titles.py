@@ -33,7 +33,7 @@ same film, and when a file has no sound.
 
 --add-to-plex: only films that decode with 0 errors, run nearly the whole film and have a known year.  Each is made
 into an .mp4 (no re-encoding), decoded again, copied to Movies/<Title (Year)>/<Title (Year)>.mp4 and checked.  Plex's
-own copy is replaced only when it is under 90% of the drive copy's length or damaged: the old file is moved to
+own copy is replaced only when it is under 90% of the film's running time or damaged: the old file is moved to
 'Movies Replaced' beside Movies, never deleted.  The drive files are never touched.  One file per film.
 
 Without --add-to-plex nothing is ever put into Plex, moved or overwritten.  Deleting happens only with --delete, after a list of every
@@ -394,7 +394,7 @@ def plan_additions(rows):
         if not row.get('in_plex'):
             adds.append((row, 'add'))
             continue
-        shortfall = row['plex_minutes'] < ADD_SHORTFALL * row['minutes']
+        shortfall = row['plex_minutes'] < ADD_SHORTFALL * row['runtime']      # the film's own length: a recording runs a few minutes long
         damaged = row.get('plex_errors') is not None and row['plex_errors'] >= DAMAGED_ERROR_LINES
         if shortfall or damaged:
             adds.append((row, 'replace'))
